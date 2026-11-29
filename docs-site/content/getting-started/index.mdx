@@ -1,0 +1,43 @@
+---
+title: Build and test
+description: Compile the template, run its tests, and keep Clippy and formatting clean.
+---
+
+# Build and test
+
+The plugin is an ordinary Rust crate pinned to the Mesh plugin SDK
+(`mesh-llm-plugin`, from the `mesh-llm` repository at a recorded revision).
+Any current Rust toolchain that supports edition 2024 builds it; the CI
+matrix proves Linux (x86-64, ARM64), macOS, and Windows (x86-64, ARM64).
+
+## Build
+
+```sh
+cargo build
+```
+
+The binary lands in `target/debug/mesh-example` (or `target/release/` with
+`--release`). That path is what you reference from `[[plugin]].command` in
+your Mesh configuration.
+
+## Test, lint, format
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+These are the same checks `.github/workflows/ci.yml` runs on every push, so
+keeping them green locally keeps CI green. The unit tests live with the HTTP
+surface in `src/server.rs` and exercise the router without a network:
+`health_reports_ok_and_greeting` asserts the `/health` JSON body, and
+`unknown_route_is_not_found` asserts a `404` for an unknown route.
+
+## What you should see
+
+A debug binary run directly binds its loopback port and then connects to a
+Mesh host. Run it under a host instead: without a host on the other end of
+the control protocol there is nothing to serve, and the process exits with an
+error rather than hanging. See
+[Install into Mesh](/getting-started/install/).

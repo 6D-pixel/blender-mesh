@@ -1,0 +1,39 @@
+---
+title: Make it yours
+description: The ordered checklist for turning the template into a real plugin.
+---
+
+# Make it yours
+
+The template's value is what you delete. Work through this order and each
+step keeps the build green:
+
+1. **Rename the plugin.** Change `name` in `plugin.toml`, the `[[plugin]]`
+   name hosts will use, the Cargo package and binary names in `Cargo.toml`,
+   and the crate name in `src/main.rs`. Update the `metadata` name in the
+   `plugin!` declaration to match.
+2. **Replace the toy protocol.** The template's `example_v1` provider is a
+   placeholder. Pick the protocol your task speaks and that the Mesh host
+   routes — the path and protocol label are a two-sided contract with the
+   host, so they must match its vocabulary exactly. The ONNX plugin's
+   `document_ocr_v1` is a worked example of a real task surface.
+3. **Declare honest capabilities.** `endpoint:inference` fits a plugin that
+   serves model tasks; trim or extend `provides` to what your plugin really
+   offers.
+4. **Build your HTTP surface.** Add routes to `src/server.rs` next to
+   `/health`, keep the unit-test pattern (in-process `oneshot` calls), and
+   move configuration from the `--greeting` flag to your own `clap`
+   arguments and environment variables.
+5. **Keep the health hook real.** Point it at a route that genuinely
+   exercises your plugin — a route that touches your dependencies — so a
+   green status means something.
+6. **Update CI names.** The workflows reference the `mesh-example` binary
+   name in their packaging steps; rename it alongside the binary.
+
+## What stays as-is
+
+The ephemeral loopback bind, the `plugin!` runtime loop, the health-hook
+shape, the CI matrix, and the release packaging are all intended to survive
+into your plugin unchanged. When a real plugin needs more than this surface —
+streaming, model assets, long-running inference — read how the ONNX plugin
+extends the same skeleton rather than inventing a new shape.
