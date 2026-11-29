@@ -1,0 +1,66 @@
+---
+title: Plugin anatomy
+description: What each file does, how the host launches the plugin, and what the plugin! declaration means.
+---
+
+# Plugin anatomy
+
+The template is deliberately small: about 180 lines of Rust across three
+files plus a manifest. Reading it end to end takes minutes, and every piece
+is something a real plugin keeps.
+
+## plugin.toml
+
+The manifest the host reads to launch the plugin:
+
+```toml
+name = "example"
+version = "0.1.0"
+description = "Minimal example plugin for Mesh LLM"
+command = "mesh-example"
+```
+
+`command` is what the host executes; the name under `[[plugin]]` in the Mesh
+configuration must match `name` here. Release archives place this file next
+to the binary so an extracted directory works as-is.
+
+## src/main.rs
+
+A two-line entrypoint: call `mesh_example::run()` and map the result to a
+process exit code, printing the error chain with `{error:#}` on failure.
+
+## src/lib.rs
+
+The plugin's core, in three moves:
+
+1. **Bind a loopback HTTP server.** `TcpListener::bind("127.0.0.1:0")` takes
+   an ephemeral port — never a fixed one, so concurrent plugins cannot
+   collide — and the axum router is served on a spawned task.
+2. **Declare the plugin** with the `plugin!` macro:
+
+| Piece | Template value | Meaning |
+| --- | --- | --- |
+| `metadata` | `PluginMetadata::new("example", VERSION, …)` | Name and version, plus `plugin_server_info` describing the executable and a hint for `[[plugin]].command`. |
+| `startup_policy` | `PluginStartupPolicy::Any` | The host may start the plugin at any time. |
+| `provides` | `capability("endpoint:inference")` | The capability the host admits this plugin for. |
+| `inference` | `provider("example").protocol("example_v1").supports_streaming(false)` | One inference provider at the loopback URL. The protocol is a toy value for the template; real plugins publish the protocol their task actually speaks. |
+| `health` | async GET of `http://{loopback}/health` | The host's health check: success requires an OK status within 2 seconds. |
+
+3. **Run the host runtime loop.** `PluginRuntime::run(plugin)` keeps the
+   control-protocol connection to the Mesh host alive.
+
+## src/server.rs
+
+The HTTP surface: a `Router` with one `GET /health` route returning
+`{"ok":true,"greeting":…}` from `ServerState`. The unit tests drive the
+router in-process with `tower::ServiceExt::oneshot`, so they need no socket.
+Add your real routes here — the health route is the only one a plugin must
+keep.
+
+## What commonly goes wrong
+
+- Binding a fixed port instead of `:0` breaks second-plugin concurrency.
+- A health hook that forgets `.error_for_status()` turns HTTP failures into
+  false positives.
+- Naming the provider protocol something the host does not route leaves
+  requests with nowhere to go; match the host's workload vocabulary exactly.

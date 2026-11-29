@@ -1,0 +1,67 @@
+---
+title: Mesh example plugin
+description: A minimal external Mesh plugin to use as the starting point for your own.
+---
+
+# Introducing the example plugin
+
+The `example` plugin is a minimal external [Mesh](https://github.com/Mesh-LLM/mesh-llm)
+plugin: a Rust binary that connects to the Mesh host over the plugin control
+protocol, binds a loopback HTTP health server, and answers host health checks.
+
+Use it as the starting point for your own plugin. It demonstrates the whole
+minimum surface — the manifest the host launches, the manifest declaration
+with capabilities and an inference provider, a loopback HTTP surface, a health
+hook, unit tests, CI, and cross-platform release packaging — with nothing else
+in the way.
+
+## The shortest useful example
+
+Build it, then point Mesh at the binary:
+
+```sh
+cargo build
+```
+
+```toml
+[[plugin]]
+name = "example"
+command = "/absolute/path/to/mesh-example"
+```
+
+Start `mesh-llm serve`. The host launches `mesh-example`, discovers the
+plugin, and runs its health check against the plugin's loopback HTTP server.
+
+## What the plugin does internally
+
+`main.rs` calls `mesh_example::run()`, which:
+
+1. Binds an axum HTTP server to `127.0.0.1:0` — an ephemeral loopback port.
+2. Declares the plugin with the `plugin!` macro: metadata, the
+   `endpoint:inference` capability, one inference provider named `example`
+   speaking the toy `example_v1` protocol with streaming disabled, and a
+   health hook that GETs the server's `/health` route with a 2-second timeout.
+3. Runs the host runtime loop, which keeps the control-protocol connection to
+   Mesh alive.
+
+The HTTP surface answers `GET /health` with
+`{"ok":true,"greeting":"hello from the example plugin"}`. The greeting is the
+template's only configuration, set with `--greeting` or `EXAMPLE_GREETING`.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `plugin.toml` | Plugin manifest: name, version, description, and the command the host launches. |
+| `src/lib.rs` | Entrypoint: argument parsing, the loopback server, the `plugin!` declaration, and the host runtime loop. |
+| `src/server.rs` | The HTTP surface and its unit tests. |
+| `.github/workflows/ci.yml` | Formatting, Clippy, tests, and builds on Linux (x86-64, ARM64), macOS, and Windows (x86-64, ARM64). |
+| `.github/workflows/release.yml` | Tagged release builds publishing archives for five targets. |
+
+## Learn
+
+- [Build and test](/getting-started/)
+- [Install into Mesh](/getting-started/install/)
+- [Read the plugin anatomy](/anatomy/)
+- [Cut a release](/releasing/)
+- [Turn the template into your plugin](/adapting/)

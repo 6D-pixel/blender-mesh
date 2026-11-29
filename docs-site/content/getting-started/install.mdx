@@ -1,0 +1,47 @@
+---
+title: Install into Mesh
+description: Point a Mesh host at the built binary and confirm the health check passes.
+---
+
+# Install into Mesh
+
+Build or download the `mesh-example` binary, then reference it from your Mesh
+configuration — typically `~/.mesh-llm/config.toml`:
+
+```toml
+[[plugin]]
+name = "example"
+command = "/absolute/path/to/mesh-example"
+```
+
+Then start `mesh-llm serve`. The host launches `mesh-example` as a command
+plugin, reads its `plugin!` declaration over the control protocol, and begins
+health checks.
+
+## Configure it
+
+The template's only configuration is the greeting the health endpoint
+returns:
+
+- `--greeting TEXT` — command-line argument, or
+- `EXAMPLE_GREETING` — environment variable read by the same flag.
+
+The default is `hello from the example plugin`. Use this as the template for
+your own plugin's configuration: parse it with `clap` in `src/lib.rs`, and
+let the host pass it through environment or arguments.
+
+## Verify
+
+The host health hook GETs the plugin's loopback `/health` route and expects a
+successful status within 2 seconds. A healthy plugin reports
+`example HTTP status 200 OK`. Check the node's plugin status view for the
+`example` plugin and its provider: an `example` inference provider speaking
+protocol `example_v1` should be listed.
+
+## Releases
+
+To skip building from source, download an archive from the
+[latest release](https://github.com/Mesh-LLM/example-plugin/releases/latest):
+`tar.gz` for Linux (x86-64, ARM64) and macOS, `zip` for Windows (x86-64,
+ARM64). Each archive carries the binary, `plugin.toml`, and the README.
+See [Releasing](/releasing/) for how those archives are produced.

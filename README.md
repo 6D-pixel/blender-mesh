@@ -5,6 +5,10 @@ Rust binary that connects to the Mesh host over the plugin control protocol,
 binds a loopback HTTP health server, and answers host health checks. Use it as
 the starting point for your own plugin.
 
+The same guidance is published as a browsable site in [docs-site](docs-site/)
+(Nextra, the same docs framework Skippy uses): `npm run dev` from that
+directory serves it locally and `npm run build` produces the static output.
+
 ## Layout
 
 - `plugin.toml` — plugin manifest: name, version, description and the command

@@ -1,0 +1,41 @@
+---
+title: Releasing
+description: Cut tagged releases with cross-platform archives straight from GitHub Actions.
+---
+
+# Releasing
+
+Two GitHub Actions workflows ship with the template.
+
+## CI
+
+`.github/workflows/ci.yml` runs formatting, Clippy, tests and builds on
+Linux (x86-64 and ARM64), macOS, and Windows (x86-64 and ARM64) on every
+push. Keep `cargo fmt --check`, `cargo clippy -D warnings`, and
+`cargo test` green locally and CI stays boring.
+
+## Release
+
+Push a `v*` tag — or dispatch the Release workflow against an existing tag —
+and `.github/workflows/release.yml` builds five targets:
+
+| Target | Runner | Archive |
+| --- | --- | --- |
+| `linux-x86_64` | `ubuntu-latest` | `.tar.gz` |
+| `linux-aarch64` | `ubuntu-24.04-arm` | `.tar.gz` |
+| `macos-aarch64` | `macos-15` | `.tar.gz` |
+| `windows-x86_64` | `windows-latest` | `.zip` |
+| `windows-aarch64` | `windows-11-arm` | `.zip` |
+
+Each target publishes two archives to the GitHub release: a stable-named one
+(`mesh-example-<target>.tar.gz` or `.zip`) and a versioned one
+(`mesh-example-<version>-<target>.…`). Archives contain the binary,
+`plugin.toml`, and the README, so an extracted directory is immediately
+usable — point `[[plugin]].command` at the binary inside it.
+
+## Checklist for a release
+
+1. Bump the version in `plugin.toml` and `Cargo.toml` together.
+2. Commit, then push the tag: `git tag v0.1.1 && git push origin v0.1.1`.
+3. Watch the Release workflow; all five targets must go green.
+4. Confirm the release page lists both archive names per target.
