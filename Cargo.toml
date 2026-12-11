@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Mesh LLM plugin that splits Blender animation renders across GPUs on a mesh"
-repository = "https://github.com/Mesh-LLM/example-plugin"
+repository = "https://github.com/6D-pixel/blender-mesh"
 
 [dependencies]
 anyhow = "1"
