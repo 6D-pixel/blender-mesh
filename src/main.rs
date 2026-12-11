@@ -1,10 +1,10 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match mesh_example::run() {
+    match mesh_render::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("example: {error:#}");
+            eprintln!("mesh-render: {error:#}");
             ExitCode::FAILURE
         }
     }

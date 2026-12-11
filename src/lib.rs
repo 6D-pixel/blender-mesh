@@ -1,19 +1,19 @@
-//! Example plugin for Mesh LLM.
+//! mesh-render: splits Blender animation renders across GPUs on a Mesh LLM
+//! mesh.
 //!
-//! A minimal external plugin: it binds a loopback HTTP health server,
-//! declares its capabilities to the Mesh host, and answers host health
-//! checks. Replace the greeting, capabilities and routes with your own
-//! feature surface. See the repository README for the release workflow.
+//! Phase 1 (messaging between nodes): the plugin declares the `render` mesh
+//! channel, logs peers as they come up and go down, and pings each new peer
+//! (see [`render`]). It also binds a loopback HTTP health server that answers
+//! host health checks.
 
+pub mod render;
 mod server;
 
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use mesh_llm_plugin::{
-    PluginMetadata, PluginRuntime, PluginStartupPolicy, capability, plugin_server_info,
-};
+use mesh_llm_plugin::{PluginMetadata, PluginRuntime, PluginStartupPolicy, plugin_server_info};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -23,8 +23,8 @@ struct Args {
     /// plugin-specific configuration supplied by environment or arguments.
     #[arg(
         long,
-        env = "EXAMPLE_GREETING",
-        default_value = "hello from the example plugin"
+        env = "MESH_RENDER_GREETING",
+        default_value = "hello from mesh-render"
     )]
     greeting: String,
 }
@@ -32,7 +32,7 @@ struct Args {
 async fn run_async(args: Args) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .context("bind example health listener")?;
+        .context("bind mesh-render health listener")?;
     let address = listener.local_addr()?;
     let url = format!("http://{address}");
     tokio::spawn(async move {
@@ -44,30 +44,26 @@ async fn run_async(args: Args) -> Result<()> {
         )
         .await
         {
-            tracing::error!(%error, "example HTTP server stopped");
+            tracing::error!(%error, "mesh-render HTTP server stopped");
         }
     });
     let health_url = format!("{url}/health");
     let plugin = mesh_llm_plugin::plugin! {
         metadata: PluginMetadata::new(
-            "example", VERSION,
+            "mesh-render", VERSION,
             plugin_server_info(
-                "mesh-example", VERSION, "Example plugin",
-                "Minimal example plugin: a loopback HTTP surface and health reporting.",
-                Some("Point [[plugin]].command at the mesh-example binary in your Mesh configuration."),
+                "mesh-render", VERSION, "Mesh Render",
+                "Splits Blender animation renders across GPUs on the mesh.",
+                Some("Point [[plugin]].command at the mesh-render binary in your Mesh configuration."),
             ),
         ),
         startup_policy: PluginStartupPolicy::Any,
-        provides: [
-            capability("endpoint:inference"),
+        mesh: [
+            mesh_llm_plugin::mesh::channel(render::CHANNEL),
         ],
-        // The declared provider is a toy protocol for the template. Real
-        // plugins publish the protocol for their task (see the ONNX plugin's
-        // document_ocr_v1) and serve it from the HTTP surface above.
-        inference: [
-            mesh_llm_plugin::inference::provider("example", url.clone())
-                .protocol("example_v1")
-                .supports_streaming(false),
+        events: [
+            mesh_llm_plugin::events::peer_up(),
+            mesh_llm_plugin::events::peer_down(),
         ],
         health: move |_context| {
             let health_url = health_url.clone();
@@ -79,9 +75,11 @@ async fn run_async(args: Args) -> Result<()> {
                     .send()
                     .await?
                     .error_for_status()?;
-                Ok(format!("example HTTP status {}", response.status()))
+                Ok(format!("mesh-render HTTP status {}", response.status()))
             })
         },
+        on_channel_message: render::on_channel_message,
+        on_mesh_event: render::on_mesh_event,
     };
     PluginRuntime::run(plugin).await
 }

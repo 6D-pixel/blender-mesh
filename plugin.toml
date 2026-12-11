@@ -1,4 +1,4 @@
-name = "example"
+name = "mesh-render"
 version = "0.1.0"
-description = "Minimal example plugin for Mesh LLM"
-command = "mesh-example"
+description = "Splits Blender animation renders across GPUs on a Mesh LLM mesh"
+command = "mesh-render"

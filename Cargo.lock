@@ -436,7 +436,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1021,32 +1021,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "mesh-example"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "mesh-llm-plugin",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower",
- "tracing",
-]
-
-[[package]]
 name = "mesh-llm-config"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?rev=71a28b5830d81bf83effcf1e08d37377540cf829#71a28b5830d81bf83effcf1e08d37377540cf829"
+version = "0.80.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
 dependencies = [
  "anyhow",
  "dirs",
+ "libc",
  "mesh-llm-types",
  "semver",
  "serde",
+ "serde_json",
  "skippy-native-runtime",
  "skippy-protocol",
  "toml",
@@ -1057,8 +1042,8 @@ dependencies = [
 
 [[package]]
 name = "mesh-llm-plugin"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?rev=71a28b5830d81bf83effcf1e08d37377540cf829#71a28b5830d81bf83effcf1e08d37377540cf829"
+version = "0.80.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1075,14 +1060,31 @@ dependencies = [
 
 [[package]]
 name = "mesh-llm-types"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?rev=71a28b5830d81bf83effcf1e08d37377540cf829#71a28b5830d81bf83effcf1e08d37377540cf829"
+version = "0.80.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
 dependencies = [
  "hex",
  "serde",
  "serde_json",
  "sha2",
  "skippy-model-artifact",
+]
+
+[[package]]
+name = "mesh-render"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "mesh-llm-plugin",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -1587,7 +1589,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1826,8 +1828,8 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "skippy-model-artifact"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?rev=71a28b5830d81bf83effcf1e08d37377540cf829#71a28b5830d81bf83effcf1e08d37377540cf829"
+version = "0.80.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1838,16 +1840,16 @@ dependencies = [
 
 [[package]]
 name = "skippy-model-ref"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?rev=71a28b5830d81bf83effcf1e08d37377540cf829#71a28b5830d81bf83effcf1e08d37377540cf829"
+version = "0.80.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "skippy-native-runtime"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?rev=71a28b5830d81bf83effcf1e08d37377540cf829#71a28b5830d81bf83effcf1e08d37377540cf829"
+version = "0.80.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
 dependencies = [
  "anyhow",
  "hex",
@@ -1858,8 +1860,8 @@ dependencies = [
 
 [[package]]
 name = "skippy-protocol"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?rev=71a28b5830d81bf83effcf1e08d37377540cf829#71a28b5830d81bf83effcf1e08d37377540cf829"
+version = "0.80.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
 dependencies = [
  "prost",
  "prost-build",
@@ -1870,8 +1872,8 @@ dependencies = [
 
 [[package]]
 name = "skippy-tokenizer"
-version = "0.78.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?rev=71a28b5830d81bf83effcf1e08d37377540cf829#71a28b5830d81bf83effcf1e08d37377540cf829"
+version = "0.80.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
 dependencies = [
  "serde",
 ]
@@ -1989,7 +1991,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
