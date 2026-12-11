@@ -10,7 +10,7 @@ repository = "https://github.com/6D-pixel/blender-mesh"
 anyhow = "1"
 axum = { version = "0.8", features = ["json"] }
 clap = { version = "4", features = ["derive", "env"] }
-mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm", tag = "v0.80.0" }
+mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm", tag = "v0.81.0" }
 reqwest = { version = "0.12", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
