@@ -1,4 +1,4 @@
-name = "mesh-render"
+name = "blender-mesh"
 version = "0.1.0"
 description = "Splits Blender animation renders across GPUs on a Mesh LLM mesh"
-command = "mesh-render"
+command = "blender-mesh"

@@ -1,4 +1,4 @@
-//! mesh-render: splits Blender animation renders across GPUs on a Mesh LLM
+//! blender-mesh: splits Blender animation renders across GPUs on a Mesh LLM
 //! mesh.
 //!
 //! Phase 1 (messaging between nodes): the plugin declares the `render` mesh
@@ -23,8 +23,8 @@ struct Args {
     /// plugin-specific configuration supplied by environment or arguments.
     #[arg(
         long,
-        env = "MESH_RENDER_GREETING",
-        default_value = "hello from mesh-render"
+        env = "BLENDER_MESH_GREETING",
+        default_value = "hello from blender-mesh"
     )]
     greeting: String,
 }
@@ -32,7 +32,7 @@ struct Args {
 async fn run_async(args: Args) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .context("bind mesh-render health listener")?;
+        .context("bind blender-mesh health listener")?;
     let address = listener.local_addr()?;
     let url = format!("http://{address}");
     tokio::spawn(async move {
@@ -44,17 +44,17 @@ async fn run_async(args: Args) -> Result<()> {
         )
         .await
         {
-            tracing::error!(%error, "mesh-render HTTP server stopped");
+            tracing::error!(%error, "blender-mesh HTTP server stopped");
         }
     });
     let health_url = format!("{url}/health");
     let plugin = mesh_llm_plugin::plugin! {
         metadata: PluginMetadata::new(
-            "mesh-render", VERSION,
+            "blender-mesh", VERSION,
             plugin_server_info(
-                "mesh-render", VERSION, "Mesh Render",
+                "blender-mesh", VERSION, "Blender Mesh",
                 "Splits Blender animation renders across GPUs on the mesh.",
-                Some("Point [[plugin]].command at the mesh-render binary in your Mesh configuration."),
+                Some("Point [[plugin]].command at the blender-mesh binary in your Mesh configuration."),
             ),
         ),
         startup_policy: PluginStartupPolicy::Any,
@@ -75,7 +75,7 @@ async fn run_async(args: Args) -> Result<()> {
                     .send()
                     .await?
                     .error_for_status()?;
-                Ok(format!("mesh-render HTTP status {}", response.status()))
+                Ok(format!("blender-mesh HTTP status {}", response.status()))
             })
         },
         on_channel_message: render::on_channel_message,

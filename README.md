@@ -1,4 +1,4 @@
-# mesh-render
+# blender-mesh
 
 A [Mesh](https://github.com/Mesh-LLM/mesh-llm) plugin that splits Blender
 animation renders across GPUs on a mesh. It started from the Mesh example
@@ -6,7 +6,7 @@ plugin.
 
 Phase 1 (current): the plugin declares the `render` mesh channel, logs peers
 as they come up and go down (with `peer_id` and `vram_bytes`), and pings each
-new peer; a peer running mesh-render answers with a pong. Logs go to the
+new peer; a peer running blender-mesh answers with a pong. Logs go to the
 stderr of `mesh-llm serve`.
 
 The same guidance is published as a browsable site in [docs-site](docs-site/)
@@ -45,12 +45,12 @@ configuration:
 
 ```toml
 [[plugin]]
-name = "mesh-render"
-command = "/absolute/path/to/mesh-render"
+name = "blender-mesh"
+command = "/absolute/path/to/blender-mesh"
 ```
 
 The plugin's only configuration in this template is the greeting the health
-endpoint returns, set with `--greeting` or `MESH_RENDER_GREETING`.
+endpoint returns, set with `--greeting` or `BLENDER_MESH_GREETING`.
 
 ## Release
 
@@ -58,5 +58,5 @@ Push a `v*` tag (or dispatch the Release workflow against an existing tag).
 The workflow builds and tests on Linux (x86-64 and ARM64), macOS and Windows
 (x86-64 and ARM64), packages `plugin.toml` and this README next to the
 binary, and publishes both a
-stable-named archive (`mesh-render-<target>.tar.gz` or `.zip`) and a
-versioned one (`mesh-render-<version>-<target>.…`) to the GitHub release.
+stable-named archive (`blender-mesh-<target>.tar.gz` or `.zip`) and a
+versioned one (`blender-mesh-<version>-<target>.…`) to the GitHub release.

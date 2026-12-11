@@ -170,6 +170,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blender-mesh"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "mesh-llm-plugin",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1068,23 +1085,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "skippy-model-artifact",
-]
-
-[[package]]
-name = "mesh-render"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "mesh-llm-plugin",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower",
- "tracing",
 ]
 
 [[package]]

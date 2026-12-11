@@ -24,31 +24,31 @@ jobs:
         include:
           - name: linux-x86_64
             os: ubuntu-latest
-            binary: mesh-render
+            binary: blender-mesh
             target: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
             package: tar
           - name: linux-aarch64
             os: ubuntu-24.04-arm
-            binary: mesh-render
+            binary: blender-mesh
             target: aarch64-unknown-linux-gnu
             archive_ext: tar.gz
             package: tar
           - name: macos-aarch64
             os: macos-15
-            binary: mesh-render
+            binary: blender-mesh
             target: aarch64-apple-darwin
             archive_ext: tar.gz
             package: tar
           - name: windows-x86_64
             os: windows-latest
-            binary: mesh-render.exe
+            binary: blender-mesh.exe
             target: x86_64-pc-windows-msvc
             archive_ext: zip
             package: zip
           - name: windows-aarch64
             os: windows-11-arm
-            binary: mesh-render.exe
+            binary: blender-mesh.exe
             target: aarch64-pc-windows-msvc
             archive_ext: zip
             package: zip
@@ -78,13 +78,13 @@ jobs:
           set -euo pipefail
           version="${{ github.event.inputs.version || github.ref_name }}"
           version="${version#v}"
-          stable_archive="mesh-render-${{ matrix.target }}.${{ matrix.archive_ext }}"
-          versioned_archive="mesh-render-${version}-${{ matrix.target }}.${{ matrix.archive_ext }}"
-          mkdir -p dist/mesh-render
-          cp "target/release/${{ matrix.binary }}" dist/mesh-render/mesh-render
-          cp plugin.toml dist/mesh-render/plugin.toml
-          cp README.md dist/mesh-render/README.md
-          tar -czf "$stable_archive" -C dist mesh-render
+          stable_archive="blender-mesh-${{ matrix.target }}.${{ matrix.archive_ext }}"
+          versioned_archive="blender-mesh-${version}-${{ matrix.target }}.${{ matrix.archive_ext }}"
+          mkdir -p dist/blender-mesh
+          cp "target/release/${{ matrix.binary }}" dist/blender-mesh/blender-mesh
+          cp plugin.toml dist/blender-mesh/plugin.toml
+          cp README.md dist/blender-mesh/README.md
+          tar -czf "$stable_archive" -C dist blender-mesh
           cp "$stable_archive" "$versioned_archive"
 
       - name: Package Windows archive
@@ -92,22 +92,22 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ github.event.inputs.version || github.ref_name }}".TrimStart("v")
-          $stableArchive = "mesh-render-${{ matrix.target }}.${{ matrix.archive_ext }}"
-          $versionedArchive = "mesh-render-$version-${{ matrix.target }}.${{ matrix.archive_ext }}"
-          New-Item -ItemType Directory -Force -Path dist/mesh-render | Out-Null
-          Copy-Item "target/release/${{ matrix.binary }}" "dist/mesh-render/mesh-render.exe"
-          Copy-Item plugin.toml "dist/mesh-render/plugin.toml"
-          Copy-Item README.md "dist/mesh-render/README.md"
-          Compress-Archive -Path "dist/mesh-render" -DestinationPath $stableArchive
+          $stableArchive = "blender-mesh-${{ matrix.target }}.${{ matrix.archive_ext }}"
+          $versionedArchive = "blender-mesh-$version-${{ matrix.target }}.${{ matrix.archive_ext }}"
+          New-Item -ItemType Directory -Force -Path dist/blender-mesh | Out-Null
+          Copy-Item "target/release/${{ matrix.binary }}" "dist/blender-mesh/blender-mesh.exe"
+          Copy-Item plugin.toml "dist/blender-mesh/plugin.toml"
+          Copy-Item README.md "dist/blender-mesh/README.md"
+          Compress-Archive -Path "dist/blender-mesh" -DestinationPath $stableArchive
           Copy-Item $stableArchive $versionedArchive
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mesh-render-${{ matrix.target }}
+          name: blender-mesh-${{ matrix.target }}
           path: |
-            mesh-render-*.tar.gz
-            mesh-render-*.zip
+            blender-mesh-*.tar.gz
+            blender-mesh-*.zip
           if-no-files-found: error
 
   publish:

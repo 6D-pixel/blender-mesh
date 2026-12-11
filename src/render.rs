@@ -2,7 +2,7 @@
 //!
 //! On every `PeerUp` the plugin logs the peer and sends it a `ping`. A plugin
 //! receiving a `ping` answers with a `pong`; the sender logs the round trip.
-//! Peers that don't run mesh-render drop the ping (the host only delivers a
+//! Peers that don't run blender-mesh drop the ping (the host only delivers a
 //! channel message to a plugin with the same name that declares the channel).
 //!
 //! Logs go to stderr, which `mesh-llm serve` inherits. Stdout carries the
@@ -45,7 +45,7 @@ fn short(peer_id: &str) -> &str {
 }
 
 fn log(line: impl AsRef<str>) {
-    eprintln!("[mesh-render] {}", line.as_ref());
+    eprintln!("[blender-mesh] {}", line.as_ref());
 }
 
 /// The ping to send to `peer_id`.
