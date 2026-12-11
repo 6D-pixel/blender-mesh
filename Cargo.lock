@@ -383,27 +383,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dirs"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e"
-dependencies = [
- "dirs-sys",
-]
-
-[[package]]
-name = "dirs-sys"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e01a3366d27ee9890022452ee61b2b63a67e6f13f58900b651ff5665f0bb1fab"
-dependencies = [
- "libc",
- "option-ext",
- "redox_users",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -453,7 +432,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -659,12 +638,6 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
-
-[[package]]
-name = "hex"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "http"
@@ -990,15 +963,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libredox"
-version = "0.1.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1038,33 +1002,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "mesh-llm-config"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
-dependencies = [
- "anyhow",
- "dirs",
- "libc",
- "mesh-llm-types",
- "semver",
- "serde",
- "serde_json",
- "skippy-native-runtime",
- "skippy-protocol",
- "toml",
- "toml_edit",
- "url",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "mesh-llm-plugin"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
+version = "0.81.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.81.0#ad237997506ee31297749f656483ab0c14fd093f"
 dependencies = [
  "anyhow",
  "async-trait",
- "mesh-llm-config",
+ "mesh-llm-plugin-config",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
@@ -1076,15 +1020,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "mesh-llm-types"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
+name = "mesh-llm-plugin-config"
+version = "0.81.0"
+source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.81.0#ad237997506ee31297749f656483ab0c14fd093f"
 dependencies = [
- "hex",
  "serde",
- "serde_json",
- "sha2",
- "skippy-model-artifact",
+ "toml",
 ]
 
 [[package]]
@@ -1196,12 +1137,6 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
-
-[[package]]
-name = "option-ext"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "parking_lot"
@@ -1429,16 +1364,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redox_users"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
-dependencies = [
- "libredox",
- "thiserror",
-]
-
-[[package]]
 name = "ref-cast"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1589,7 +1514,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1700,12 +1625,6 @@ dependencies = [
  "core-foundation-sys",
  "libc",
 ]
-
-[[package]]
-name = "semver"
-version = "1.0.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
@@ -1827,58 +1746,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
-name = "skippy-model-artifact"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
-dependencies = [
- "anyhow",
- "async-trait",
- "serde",
- "serde_json",
- "skippy-model-ref",
-]
-
-[[package]]
-name = "skippy-model-ref"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "skippy-native-runtime"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
-dependencies = [
- "anyhow",
- "hex",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "skippy-protocol"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
-dependencies = [
- "prost",
- "prost-build",
- "protoc-bin-vendored",
- "serde",
- "skippy-tokenizer",
-]
-
-[[package]]
-name = "skippy-tokenizer"
-version = "0.80.0"
-source = "git+https://github.com/Mesh-LLM/mesh-llm?tag=v0.80.0#2b9e64aecdcebaa4242d0718e257bbd59cbf2575"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1991,7 +1858,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2108,19 +1975,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.25.19+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd43688c4858d7264ae1cf9a9f874a67c3feb74a883b1cd7bebd6a4ea8307218"
-dependencies = [
- "indexmap",
- "toml_datetime",
- "toml_parser",
- "toml_writer",
- "winnow",
 ]
 
 [[package]]
@@ -2527,9 +2381,6 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "writeable"
