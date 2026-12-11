@@ -52,6 +52,19 @@ command = "/absolute/path/to/blender-mesh"
 The plugin's only configuration in this template is the greeting the health
 endpoint returns, set with `--greeting` or `BLENDER_MESH_GREETING`.
 
+## Test scene
+
+`scenes/new_year_scene.py` builds a procedural New Year scene (a lit tree,
+"2027", falling snow and a slow camera arc; 120 frames at 1280×720) with no
+external files. Motion is keyframed, not simulated, so every machine renders
+identical frames. `scenes/enable_gpu.py` turns on Cycles GPU rendering for
+one run.
+
+```bash
+blender -b --factory-startup --python scenes/new_year_scene.py -- scenes/new_year.blend
+blender -b scenes/new_year.blend --python scenes/enable_gpu.py -o //frames/frame_ -f 60 -- METAL   # CUDA on NVIDIA
+```
+
 ## Release
 
 Push a `v*` tag (or dispatch the Release workflow against an existing tag).
