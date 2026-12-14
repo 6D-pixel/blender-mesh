@@ -1,49 +1,146 @@
 # blender-mesh
 
-A [Mesh](https://github.com/Mesh-LLM/mesh-llm) plugin that splits Blender
-animation renders across GPUs on a mesh. It started from the Mesh example
-plugin.
+Render a Blender animation on several computers at once.
 
-The machine you submit a job from cuts the frame range into chunks and hands
-one chunk at a time to every worker, itself included, so faster GPUs take
-more chunks. Workers fetch the `.blend` (cached by hash), render headless
-with Blender on their GPU and stream the frames back; ffmpeg joins them into
-`video.mp4`. A chunk whose worker leaves, fails or times out is rendered by
-someone else. Logs go to the stderr of `mesh-llm serve`.
+blender-mesh is a plugin for [mesh-llm](https://github.com/Mesh-LLM/mesh-llm).
+You start a render on one machine; it splits the frames into small chunks,
+every machine on the mesh (including yours) renders chunks on its GPU, and the
+frames come back to you as a finished `video.mp4`. Faster GPUs simply take more
+chunks, and if a machine drops out its chunk is rendered by someone else.
 
-The same guidance is published as a browsable site in [docs-site](docs-site/)
-(Nextra, the same docs framework Skippy uses): `npm run dev` from that
-directory serves it locally and `npm run build` produces the static output.
+![A frame from the test scene](docs/images/frame.jpg)
 
-## Layout
+*A frame of the test scene, rendered by a MacBook (M2) and a Windows laptop
+(GTX 1050 Ti) together: 48 frames in 4 min 36 s.*
 
-- `plugin.toml` — plugin manifest: name, version, description and the command
-  the host launches.
-- `src/lib.rs` — plugin entrypoint: argument parsing, the loopback HTTP
-  server, the `plugin!` manifest declaration (mesh channel, peer event
-  subscriptions, health hook) and the host runtime loop.
-- `src/render.rs` — the `render` channel: ping/pong (carrying each node's
-  Blender version and GPUs) and the mesh event and channel message hooks.
-- `src/schedule.rs` — the coordinator: chunk queue, worker selection,
-  retries, endgame copies, cancel, ffmpeg, and the `render`,
-  `render_status`, `cancel_render` and `workers` tools.
-- `src/job.rs` — the worker side: run Blender for one chunk, refuse jobs it
-  shouldn't take, stop Blender on `cancel`.
-- `src/worker.rs` — this node's settings, the Blender/GPU probe and the
-  cancel registry.
-- `src/transfer.rs` — mesh streams for the scene and the frames.
-- `src/settings.rs` — per-job render settings (engine, samples, resolution,
-  denoise).
-- `bundle/register-mesh-plugin-ui.js` — the console page.
-- `scripts/package.sh`, `scripts/package.ps1` — build an installable package.
-- `src/server.rs` — the plugin's HTTP surface with its unit tests.
-- `.github/workflows/ci.yml` — formatting, Clippy, tests and build on Linux
-  (x86-64 and ARM64), macOS and Windows (x86-64 and ARM64).
-- `.github/workflows/release.yml` — tagged release builds publishing
-  `tar.gz` archives for Linux (x86-64, ARM64) and macOS, and `zip` archives
-  for Windows (x86-64, ARM64).
+## What you need
 
-## Build and test
+On **every** machine:
+
+| | macOS | Windows |
+|---|---|---|
+| mesh-llm 0.81+ | `brew install mesh-llm/tap/mesh-llm` | `irm https://meshllm.cloud/install.ps1 \| iex` |
+| Blender (same version everywhere) | `brew install --cask blender` | `winget install BlenderFoundation.Blender` |
+| Rust, to build the plugin | `brew install rustup && rustup-init` | `winget install Rustlang.Rustup` |
+
+On the machine you start renders from, also install **ffmpeg**
+(`brew install ffmpeg` / `winget install Gyan.FFmpeg`) to join the frames into a video.
+
+Keep the clocks of all machines in sync (automatic time on): mesh-llm drops
+messages from a machine whose clock is more than a couple of minutes off.
+
+## Setup
+
+**1. Build and install the plugin** (on every machine):
+
+```sh
+git clone https://github.com/6D-pixel/blender-mesh
+cd blender-mesh
+scripts/package.sh            # Windows: .\scripts\package.ps1
+mesh-llm plugins install --archive target/blender-mesh-0.1.0-local.tar.gz --name blender-mesh --version 0.1.0
+```
+
+On Windows the archive is `target\blender-mesh-0.1.0-local.zip`.
+
+**2. Let the machine render**: add this to `~/.mesh-llm/config.toml`
+(Windows: `C:\Users\<you>\.mesh-llm\config.toml`):
+
+```toml
+[[plugin]]
+name = "blender-mesh"
+
+[plugin.settings]
+worker = true                   # render jobs on this machine (default: false)
+# blender = "/path/to/blender"  # only if Blender is not in the usual place
+# gpu = "CUDA"                  # METAL, CUDA, OPTIX, HIP or ONEAPI
+```
+
+Check it with `mesh-llm config validate`.
+
+**3. Connect the machines.** On your main machine:
+
+```sh
+mesh-llm serve
+```
+
+It prints an invite token (`Invite created for mesh …: <token>`). On every
+other machine:
+
+```sh
+mesh-llm serve --join <token>
+```
+
+The token lets anyone join your mesh, so share it only with your own machines.
+
+## Render a video
+
+See which machines can render:
+
+```sh
+mesh-llm plugins call blender-mesh workers
+```
+
+Start a render (frames 1 to 48 of a scene on this machine):
+
+```sh
+mesh-llm plugins call blender-mesh render --input '{"scene":"/path/to/scene.blend","start":1,"end":48}'
+```
+
+Watch it live at **http://127.0.0.1:3131/plugins/blender-mesh/jobs**:
+
+![The Render jobs page in the mesh-llm console](docs/images/console.png)
+
+When it is done, the frames and `video.mp4` are in
+`~/blender-mesh-output/<job_id>/`:
+
+```sh
+open ~/blender-mesh-output/      # Windows: explorer %USERPROFILE%\blender-mesh-output
+```
+
+Other commands:
+
+```sh
+mesh-llm plugins call blender-mesh render_status                              # progress of every job
+mesh-llm plugins call blender-mesh cancel_render --input '{"job_id":"job-…"}' # stop a job
+```
+
+### Render options
+
+Add any of these to the `render` input:
+
+| Option | What it does | Default |
+|---|---|---|
+| `settings` | overrides the scene's render settings on every machine: `samples`, `resolution_percent`, `resolution_x`, `resolution_y`, `engine` (`CYCLES`, `BLENDER_EEVEE`, `BLENDER_WORKBENCH`), `denoise` | the scene's own |
+| `workers` | only these peer IDs (`[]` = this machine only) | every worker |
+| `use_local` | let this machine render too | its `worker` setting |
+| `chunk_size` | frames per chunk | 4 |
+| `fps` | frame rate of the video | 24 |
+
+A quick preview, for example:
+
+```sh
+mesh-llm plugins call blender-mesh render --input '{"scene":"/path/to/scene.blend","start":1,"end":48,"settings":{"samples":16,"resolution_percent":50}}'
+```
+
+## Troubleshooting
+
+- **A machine is missing from `workers`**: it needs `worker = true`, the same
+  Blender version as yours, and a running `mesh-llm serve` joined with your
+  token. The `render` reply lists every machine it left out and why.
+- **Nothing arrives from a machine that is connected**: check its clock.
+- **No video, only frames**: install ffmpeg on the machine that started the job.
+- **Logs**: the plugin writes `[blender-mesh] …` lines to the output of
+  `mesh-llm serve`.
+
+## Safety
+
+- Blender runs with `--disable-autoexec`, so a scene received from another
+  machine can never run the Python scripts stored in it.
+- Each job carries a random secret: only the machine given a chunk can download
+  the scene, and only the machine that started the job can collect its frames.
+- Machines render only if you set `worker = true`.
+
+## For developers
 
 ```sh
 cargo build
@@ -52,67 +149,19 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-## Install into Mesh
+| File | What it does |
+|---|---|
+| `src/lib.rs` | plugin entry: manifest, tools, settings, console page |
+| `src/schedule.rs` | the machine that starts a job: chunk queue, retries, cancel, ffmpeg |
+| `src/job.rs` | the rendering machine: runs Blender for one chunk |
+| `src/transfer.rs` | sends the scene and the frames over mesh streams |
+| `src/worker.rs` | this machine's settings and Blender/GPU check |
+| `src/render.rs` | ping/pong between machines |
+| `src/settings.rs` | per-job render settings |
+| `bundle/register-mesh-plugin-ui.js` | the Render jobs page |
+| `scripts/package.sh`, `.ps1` | build the installable package |
 
-Build or download the binary, then reference it from your Mesh
-configuration:
-
-```toml
-[[plugin]]
-name = "blender-mesh"
-command = "/absolute/path/to/blender-mesh"
-```
-
-A node renders only when it opts in. Settings go under the plugin entry;
-mesh-llm validates them by running the binary with `--print-package-manifest`:
-
-```toml
-[plugin.settings]
-worker = true                 # render jobs on this node (default false)
-# blender = "/path/to/blender" # default: the usual install location
-# gpu = "CUDA"                 # METAL, CUDA, OPTIX, HIP or ONEAPI
-```
-
-Every machine in one job must run the same Blender version (by default the
-submitting machine's); the `render` tool lists anyone it left out and why.
-
-## Console page
-
-Installed as a package (not as a `[[plugin]]` command), the plugin adds a
-**Render jobs** page to the mesh-llm console at
-`http://127.0.0.1:3131/plugins/blender-mesh/jobs`: every machine with its
-Blender and GPU, and each job's progress, per-worker speed and a Cancel
-button. Build and install the package, then drop `command` from the plugin
-entry:
-
-```sh
-scripts/package.sh        # Windows: .\scripts\package.ps1
-mesh-llm plugins install --archive target/blender-mesh-0.1.0-local.tar.gz --name blender-mesh --version 0.1.0
-```
-
-## Use
-
-The tools are on the local mesh-llm API, through the CLI or
-`POST http://127.0.0.1:3131/api/plugins/blender-mesh/tools/<tool>`:
-
-```sh
-mesh-llm plugins call blender-mesh workers
-mesh-llm plugins call blender-mesh render --input '{"scene":"/path/scene.blend","start":1,"end":120}'
-mesh-llm plugins call blender-mesh render_status --input '{"job_id":"job-..."}'
-mesh-llm plugins call blender-mesh cancel_render --input '{"job_id":"job-..."}'
-```
-
-`render` also takes `chunk_size` (default 4), `fps` (24), `workers` (peer
-ids), `use_local`, `chunk_timeout_secs` (1800), `blender_version` and
-`settings` (`engine`, `samples`, `resolution_x`, `resolution_y`,
-`resolution_percent`, `denoise`). Frames and the video land in
-`~/blender-mesh-output/<job_id>/`.
-
-## Release
-
-Push a `v*` tag (or dispatch the Release workflow against an existing tag).
-The workflow builds and tests on Linux (x86-64 and ARM64), macOS and Windows
-(x86-64 and ARM64), packages `plugin.toml` and this README next to the
-binary, and publishes both a
-stable-named archive (`blender-mesh-<target>.tar.gz` or `.zip`) and a
-versioned one (`blender-mesh-<version>-<target>.…`) to the GitHub release.
+Without installing a package, a `[[plugin]]` entry can also point at the
+binary with `command = "/path/to/blender-mesh"` (no console page then).
+Releases: push a `v*` tag; the Release workflow builds archives for Linux,
+macOS and Windows.
