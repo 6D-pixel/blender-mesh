@@ -489,7 +489,7 @@ pub fn on_job(message: proto::ChannelMessage, mut context: PluginContext<'static
         job.job_id,
         short(&message.source_peer_id),
         job.scene_name,
-        &job.scene_sha256.get(..12).unwrap_or(""),
+        job.scene_sha256.get(..12).unwrap_or(""),
         job.start,
         job.end
     ));
