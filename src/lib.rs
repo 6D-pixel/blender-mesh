@@ -65,6 +65,15 @@ fn build_plugin(health_url: String) -> SimplePlugin {
         ),
         startup_policy: PluginStartupPolicy::Any,
         config: [worker::config_schema_manifest()],
+        web_ui: [
+            mesh_llm_plugin::web_ui()
+                .bundle(mesh_llm_plugin::web_ui_bundle("main", "bundle"))
+                .page(
+                    mesh_llm_plugin::web_ui_page("jobs", "Render jobs", "jobs", "register-mesh-plugin-ui.js")
+                        .bundle_id("main")
+                        .primary_placement(),
+                ),
+        ],
         mesh: [
             mesh_llm_plugin::mesh::channel(render::CHANNEL),
         ],
@@ -172,5 +181,12 @@ mod tests {
             .map(|setting| setting["key"].as_str().unwrap())
             .collect();
         assert_eq!(keys, ["worker", "blender", "gpu"]);
+        assert_eq!(json["web_ui"]["pages"][0]["route"], "jobs");
+        assert!(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("bundle/register-mesh-plugin-ui.js")
+                .is_file(),
+            "the page's entry script must ship in bundle/"
+        );
     }
 }

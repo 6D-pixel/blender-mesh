@@ -84,6 +84,9 @@ jobs:
           cp "target/release/${{ matrix.binary }}" dist/blender-mesh/blender-mesh
           cp plugin.toml dist/blender-mesh/plugin.toml
           cp README.md dist/blender-mesh/README.md
+          mkdir -p dist/blender-mesh/bundle
+          cp bundle/register-mesh-plugin-ui.js dist/blender-mesh/bundle/register-mesh-plugin-ui.js
+          "target/release/${{ matrix.binary }}" --print-package-manifest > dist/blender-mesh/plugin-manifest.json
           tar -czf "$stable_archive" -C dist blender-mesh
           cp "$stable_archive" "$versioned_archive"
 
@@ -98,6 +101,9 @@ jobs:
           Copy-Item "target/release/${{ matrix.binary }}" "dist/blender-mesh/blender-mesh.exe"
           Copy-Item plugin.toml "dist/blender-mesh/plugin.toml"
           Copy-Item README.md "dist/blender-mesh/README.md"
+          New-Item -ItemType Directory -Force "dist/blender-mesh/bundle" | Out-Null
+          Copy-Item bundle/register-mesh-plugin-ui.js "dist/blender-mesh/bundle/register-mesh-plugin-ui.js"
+          & "target/release/${{ matrix.binary }}" --print-package-manifest | Set-Content -Encoding utf8 "dist/blender-mesh/plugin-manifest.json"
           Compress-Archive -Path "dist/blender-mesh" -DestinationPath $stableArchive
           Copy-Item $stableArchive $versionedArchive
 
