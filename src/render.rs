@@ -1,4 +1,6 @@
-//! Phase 1: messaging between nodes on the `render` mesh channel.
+//! Messaging between nodes on the `render` mesh channel.
+//!
+//! Phase 1 is ping/pong; Phase 2 job messages are handled in [`crate::job`].
 //!
 //! On every `PeerUp` the plugin logs the peer and sends it a `ping`. A plugin
 //! receiving a `ping` answers with a `pong`; the sender logs the round trip.
@@ -34,17 +36,17 @@ pub struct Pong {
     pub ping_sent_at_ms: u64,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-fn short(peer_id: &str) -> &str {
+pub(crate) fn short(peer_id: &str) -> &str {
     peer_id.get(..10).unwrap_or(peer_id)
 }
 
-fn log(line: impl AsRef<str>) {
+pub(crate) fn log(line: impl AsRef<str>) {
     eprintln!("[blender-mesh] {}", line.as_ref());
 }
 
@@ -92,19 +94,23 @@ pub fn on_mesh_event<'a>(
                 if peer.peer_id.is_empty() || peer.peer_id == event.local_peer_id {
                     return Ok(());
                 }
+                crate::job::peer_up(&peer.peer_id);
                 context
                     .send_channel_message(ping_message(&peer.peer_id, now_ms())?)
                     .await?;
                 log(format!("ping -> {}", short(&peer.peer_id)));
             }
-            Kind::PeerDown => log(format!("peer down: {}", peer.peer_id)),
+            Kind::PeerDown => {
+                crate::job::peer_down(&peer.peer_id);
+                log(format!("peer down: {}", peer.peer_id));
+            }
             _ => {}
         }
         Ok(())
     })
 }
 
-/// `on_channel_message` hook: answer pings, log pongs.
+/// `on_channel_message` hook: answer pings, log pongs, hand job messages to [`crate::job`].
 pub fn on_channel_message<'a>(
     message: proto::ChannelMessage,
     context: &'a mut PluginContext<'_>,
@@ -124,6 +130,11 @@ pub fn on_channel_message<'a>(
                     short(&message.source_peer_id),
                     now_ms().saturating_sub(pong.ping_sent_at_ms),
                 ));
+            }
+            crate::job::KIND_JOB => crate::job::on_job(message, context.owned())?,
+            crate::job::KIND_JOB_DONE => {
+                let done: crate::job::JobDone = serde_json::from_slice(&message.body)?;
+                crate::job::on_job_done(done, message.source_peer_id.clone(), context.owned());
             }
             other => log(format!(
                 "ignoring {CHANNEL} message kind {other:?} from {}",

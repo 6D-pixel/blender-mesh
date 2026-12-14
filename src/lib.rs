@@ -5,7 +5,11 @@
 //! channel, logs peers as they come up and go down, and pings each new peer
 //! (see [`render`]). It also binds a loopback HTTP health server that answers
 //! host health checks.
+//!
+//! Phase 2 (one remote render): the `render` tool sends a job to a worker,
+//! which runs headless Blender and streams the frames back (see [`job`]).
 
+pub mod job;
 pub mod render;
 mod server;
 
@@ -13,7 +17,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use mesh_llm_plugin::{PluginMetadata, PluginRuntime, PluginStartupPolicy, plugin_server_info};
+use mesh_llm_plugin::{
+    PluginMetadata, PluginRuntime, PluginStartupPolicy, mcp, plugin_server_info,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -65,6 +71,16 @@ async fn run_async(args: Args) -> Result<()> {
             mesh_llm_plugin::events::peer_up(),
             mesh_llm_plugin::events::peer_down(),
         ],
+        mcp: [
+            mcp::tool("render")
+                .description("Render frames of a .blend scene on a worker's GPU and save them on this machine. The scene must already be on the worker.")
+                .input::<job::RenderArgs>()
+                .handle(|args, context| Box::pin(job::start_render(args, context))),
+            mcp::tool("render_status")
+                .description("Show render jobs started from this machine and the frames saved so far.")
+                .input::<job::StatusArgs>()
+                .handle(|args, _context| Box::pin(async move { Ok(job::status(args)) })),
+        ],
         health: move |_context| {
             let health_url = health_url.clone();
             Box::pin(async move {
@@ -80,7 +96,8 @@ async fn run_async(args: Args) -> Result<()> {
         },
         on_channel_message: render::on_channel_message,
         on_mesh_event: render::on_mesh_event,
-    };
+    }
+    .on_open_stream(|request, _context| Box::pin(job::open_stream(request)));
     PluginRuntime::run(plugin).await
 }
 
