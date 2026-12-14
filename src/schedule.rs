@@ -25,11 +25,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::job::{
-    Cancel, Job, JobDone, KIND_CANCEL, KIND_JOB, new_id, output_root, run_blender, safe_frame_name,
+    Cancel, Job, JobDone, KIND_CANCEL, KIND_JOB, MAX_CHUNK_FRAMES, expected_frames, new_id,
+    output_root, run_blender, safe_frame_name,
 };
 use crate::render::{CHANNEL, log, short};
 use crate::settings::RenderSettings;
-use crate::transfer::{self, Want};
+use crate::transfer::{self, MAX_FRAME_BYTES, Want};
 use crate::worker::{self, WorkerInfo};
 
 /// The coordinator's own worker name.
@@ -133,6 +134,9 @@ impl WorkerStats {
 #[derive(Debug)]
 struct RunJob {
     scene: PathBuf,
+    /// Secret sent with each chunk; workers show it to fetch the scene and
+    /// ask for it before handing out frames.
+    token: String,
     blender_version: Option<String>,
     scene_sha256: String,
     scene_name: String,
@@ -192,7 +196,7 @@ pub fn peer_has_plugin(peer_id: &str, info: Option<WorkerInfo>) {
 /// Tell a worker to stop an attempt that is no longer needed.
 fn send_cancel(attempt_id: String, worker_name: String) {
     if worker_name == LOCAL {
-        worker::cancel(&attempt_id);
+        worker::cancel(&local_key(&attempt_id));
         return;
     }
     tokio::spawn(async move {
@@ -213,6 +217,21 @@ fn send_cancel(attempt_id: String, worker_name: String) {
             )),
         }
     });
+}
+
+/// The Blender version most peer workers have, so a job submitted from a
+/// node without Blender still runs on a single version.
+fn most_common_version(sched: &Scheduler) -> Option<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for info in sched.peers.values().flatten() {
+        if info.worker && !info.blender_version.is_empty() {
+            *counts.entry(&info.blender_version).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(version, _)| version.to_string())
 }
 
 /// Why `info` can't render a job that needs Blender `wanted`, if it can't.
@@ -300,20 +319,22 @@ fn assign(sched: &mut Scheduler) -> Vec<Assignment> {
             if !job.active() {
                 break;
             }
-            let Some(worker) = job
-                .workers
-                .iter()
-                .find(|(name, stats)| !stats.dropped && !busy.contains(*name))
-                .map(|(name, _)| name.clone())
-            else {
-                break;
-            };
-            let next = job
+            let waiting = job
                 .chunks
                 .iter()
-                .position(|c| c.state == ChunkState::Waiting)
-                .or_else(|| endgame_chunk(sched, &job_id, &worker));
-            let Some(chunk) = next else {
+                .position(|c| c.state == ChunkState::Waiting);
+            // The first idle worker that has something to do: a waiting
+            // chunk, or (at the end) a slower worker's chunk to race.
+            let found = job
+                .workers
+                .iter()
+                .filter(|(name, stats)| !stats.dropped && !busy.contains(*name))
+                .find_map(|(name, _)| {
+                    waiting
+                        .or_else(|| endgame_chunk(sched, &job_id, name))
+                        .map(|chunk| (name.clone(), chunk))
+                });
+            let Some((worker, chunk)) = found else {
                 break;
             };
             let attempt_id = new_id(&format!("{job_id}-c{chunk}-"));
@@ -386,6 +407,7 @@ fn start_attempt((attempt_id, worker, job_id, chunk): Assignment) {
                 end: c.end,
                 settings: run.settings.clone(),
                 blender_version: run.blender_version.clone(),
+                token: run.token.clone(),
             },
             run.scene.clone(),
         )
@@ -403,24 +425,15 @@ fn start_attempt((attempt_id, worker, job_id, chunk): Assignment) {
     if worker == LOCAL {
         tokio::spawn(async move {
             let started = Instant::now();
-            let result = run_blender(&job, &scene).await;
-            let seconds = started.elapsed().as_secs_f64();
+            let dir = crate::job::new_run_dir();
+            let result =
+                crate::job::cancellable(&local_key(&attempt_id), run_blender(&job, &scene, &dir))
+                    .await;
             match result {
-                Ok(frames) => {
-                    let dir = crate::job::work_root().join(&attempt_id);
-                    let copied: Result<()> = frames.iter().try_for_each(|frame| {
-                        let dest = output_root().join(&job_id);
-                        std::fs::create_dir_all(&dest)?;
-                        std::fs::copy(dir.join(frame), dest.join(frame))?;
-                        Ok(())
-                    });
-                    match copied {
-                        Ok(()) => attempt_done(&attempt_id, frames.len() as u32, seconds),
-                        Err(error) => attempt_failed(&attempt_id, &format!("{error:#}"), false),
-                    }
-                }
+                Ok(frames) => claim(&attempt_id, &dir, &frames, started.elapsed().as_secs_f64()),
                 Err(error) => attempt_failed(&attempt_id, &format!("{error:#}"), false),
             }
+            let _ = std::fs::remove_dir_all(&dir);
             dispatch_all();
             finish_if_complete(&job_id).await;
         });
@@ -442,21 +455,73 @@ fn start_attempt((attempt_id, worker, job_id, chunk): Assignment) {
 
 // ------------------------------------------------------------------ results
 
+/// Cancel key of a chunk this node renders itself.
+fn local_key(attempt_id: &str) -> String {
+    format!("{LOCAL}/{attempt_id}")
+}
+
+/// What `on_job_done` accepted: where to fetch from and what to expect.
+struct Accepted {
+    job_id: String,
+    token: String,
+    frames: Vec<String>,
+    seconds: f64,
+}
+
+/// Check a `job_done` against the attempt it claims to finish.
+fn accept_done(sched: &mut Scheduler, done: &JobDone, worker: &str) -> Result<Accepted, String> {
+    let attempt = sched
+        .attempts
+        .get_mut(&done.job_id)
+        .ok_or("no such running chunk (late or duplicate result)")?;
+    if attempt.worker != worker {
+        return Err(format!("chunk belongs to {}", short(&attempt.worker)));
+    }
+    if attempt.fetching {
+        return Err("duplicate result".into());
+    }
+    let job = sched.jobs.get(&attempt.job_id).ok_or("job is gone")?;
+    let chunk = &job.chunks[attempt.chunk];
+    let expected = expected_frames(chunk.start, chunk.end);
+    if done.ok && done.frames != expected {
+        return Err(format!(
+            "frame list doesn't match frames {}-{}",
+            chunk.start, chunk.end
+        ));
+    }
+    // Speed comes from the worker but can't exceed what we saw.
+    let elapsed = attempt.started.elapsed().as_secs_f64();
+    let seconds = if done.seconds.is_finite() && done.seconds > 0.0 && done.seconds <= elapsed + 5.0
+    {
+        done.seconds
+    } else {
+        elapsed
+    };
+    if done.ok {
+        attempt.fetching = true;
+    }
+    Ok(Accepted {
+        job_id: attempt.job_id.clone(),
+        token: job.token.clone(),
+        frames: expected,
+        seconds,
+    })
+}
+
 /// A worker answered `job_done` for one attempt.
 pub fn on_job_done(done: JobDone, worker: String) {
     let attempt_id = done.job_id.clone();
-    let known = scheduler()
-        .lock()
-        .unwrap()
-        .attempts
-        .contains_key(&attempt_id);
-    if !known {
-        log(format!(
-            "ignoring late result {attempt_id} from {}",
-            short(&worker)
-        ));
-        return;
-    }
+    let accepted = accept_done(&mut scheduler().lock().unwrap(), &done, &worker);
+    let accepted = match accepted {
+        Ok(accepted) => accepted,
+        Err(reason) => {
+            log(format!(
+                "ignoring result {attempt_id} from {}: {reason}",
+                short(&worker)
+            ));
+            return;
+        }
+    };
     if !done.ok {
         let error = done.error.unwrap_or_else(|| "unknown error".into());
         log(format!(
@@ -468,34 +533,45 @@ pub fn on_job_done(done: JobDone, worker: String) {
         return;
     }
     // The worker is free again while we fetch its frames.
-    if let Some(attempt) = scheduler().lock().unwrap().attempts.get_mut(&attempt_id) {
-        attempt.fetching = true;
-    }
     dispatch_all();
     tokio::spawn(async move {
-        let job_id = match scheduler().lock().unwrap().attempts.get(&attempt_id) {
-            Some(attempt) => attempt.job_id.clone(),
-            None => return,
-        };
-        let fetched = fetch_frames(&worker, &attempt_id, &job_id, &done.frames).await;
+        let incoming = output_root()
+            .join(&accepted.job_id)
+            .join(".incoming")
+            .join(&attempt_id);
+        // A generous ceiling per frame, so a stalled transfer can't hang the job.
+        let limit = Duration::from_secs(120 + 300 * accepted.frames.len() as u64);
+        let fetched = tokio::time::timeout(
+            limit,
+            fetch_frames(
+                &worker,
+                &attempt_id,
+                &accepted.token,
+                &accepted.frames,
+                &incoming,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("took over {} s", limit.as_secs())));
         match fetched {
-            Ok(()) => attempt_done(&attempt_id, done.frames.len() as u32, done.seconds),
+            Ok(()) => claim(&attempt_id, &incoming, &accepted.frames, accepted.seconds),
             Err(error) => attempt_failed(&attempt_id, &format!("fetch frames: {error:#}"), false),
         }
+        let _ = std::fs::remove_dir_all(&incoming);
         dispatch_all();
-        finish_if_complete(&job_id).await;
+        finish_if_complete(&accepted.job_id).await;
     });
 }
 
 async fn fetch_frames(
     worker: &str,
     attempt_id: &str,
-    job_id: &str,
+    token: &str,
     frames: &[String],
+    dest: &Path,
 ) -> Result<()> {
     let mut ctx = context().context("no host connection yet")?;
-    let dest = output_root().join(job_id);
-    std::fs::create_dir_all(&dest)?;
+    tokio::fs::create_dir_all(dest).await?;
     for frame in frames {
         if !safe_frame_name(frame) {
             bail!("refusing frame name {frame:?}");
@@ -503,22 +579,44 @@ async fn fetch_frames(
         let want = Want::Frame {
             job_id: attempt_id.to_string(),
             frame: frame.clone(),
+            token: token.to_string(),
         };
-        let bytes = transfer::fetch(&mut ctx, worker, &want).await?;
-        std::fs::write(dest.join(frame), &bytes)?;
+        transfer::fetch_to_file(&mut ctx, worker, &want, &dest.join(frame), MAX_FRAME_BYTES)
+            .await?;
     }
     Ok(())
 }
 
-fn attempt_done(attempt_id: &str, frames: u32, seconds: f64) {
-    let losers = record_done(
-        &mut scheduler().lock().unwrap(),
-        attempt_id,
-        frames,
-        seconds,
-    );
-    for (loser, worker_name) in losers {
-        send_cancel(loser, worker_name);
+/// An attempt's frames are in `from`: if it is still the live copy of its
+/// chunk, move them into the job's folder and mark the chunk done, all under
+/// the lock, so a losing copy can never overwrite frames ffmpeg is reading.
+fn claim(attempt_id: &str, from: &Path, frames: &[String], seconds: f64) {
+    let outcome = {
+        let mut sched = scheduler().lock().unwrap();
+        let Some(job_id) = sched.attempts.get(attempt_id).map(|a| a.job_id.clone()) else {
+            log(format!(
+                "{attempt_id}: another copy finished first; frames discarded"
+            ));
+            return;
+        };
+        let dest = output_root().join(&job_id);
+        let copied = (|| -> Result<()> {
+            std::fs::create_dir_all(&dest)?;
+            for frame in frames {
+                std::fs::copy(from.join(frame), dest.join(frame))
+                    .with_context(|| format!("save {frame}"))?;
+            }
+            Ok(())
+        })();
+        copied.map(|()| record_done(&mut sched, attempt_id, frames.len() as u32, seconds))
+    };
+    match outcome {
+        Ok(losers) => {
+            for (loser, worker_name) in losers {
+                send_cancel(loser, worker_name);
+            }
+        }
+        Err(error) => attempt_failed(attempt_id, &format!("{error:#}"), false),
     }
 }
 
@@ -572,18 +670,38 @@ fn record_done(
 }
 
 /// An attempt failed or was lost. `worker_gone` drops the worker at once.
+/// If that fails the job, every other chunk of it is stopped.
 fn attempt_failed(attempt_id: &str, error: &str, worker_gone: bool) {
-    let mut sched = scheduler().lock().unwrap();
+    let stop = record_failure(
+        &mut scheduler().lock().unwrap(),
+        attempt_id,
+        error,
+        worker_gone,
+    );
+    for (attempt, worker_name) in stop {
+        send_cancel(attempt, worker_name);
+    }
+}
+
+fn record_failure(
+    sched: &mut Scheduler,
+    attempt_id: &str,
+    error: &str,
+    worker_gone: bool,
+) -> Vec<(String, String)> {
     let Some(attempt) = sched.attempts.remove(attempt_id) else {
-        return;
+        return Vec::new();
     };
     let other_copy_running = sched
         .attempts
         .values()
         .any(|a| a.job_id == attempt.job_id && a.chunk == attempt.chunk);
     let Some(job) = sched.jobs.get_mut(&attempt.job_id) else {
-        return;
+        return Vec::new();
     };
+    if !job.active() {
+        return Vec::new();
+    }
     let stats = job.workers.entry(attempt.worker.clone()).or_default();
     stats.failures += 1;
     if worker_gone || stats.failures >= MAX_WORKER_FAILURES {
@@ -596,7 +714,7 @@ fn attempt_failed(attempt_id: &str, error: &str, worker_gone: bool) {
     }
     let chunk = &mut job.chunks[attempt.chunk];
     if matches!(chunk.state, ChunkState::Done { .. }) || other_copy_running {
-        return;
+        return Vec::new();
     }
     chunk.failures += 1;
     chunk.state = ChunkState::Waiting;
@@ -604,16 +722,39 @@ fn attempt_failed(attempt_id: &str, error: &str, worker_gone: bool) {
         "{}: frames {}-{} back in the queue ({error})",
         attempt.job_id, chunk.start, chunk.end
     ));
-    if chunk.failures >= MAX_CHUNK_FAILURES {
-        job.state = "failed".into();
-        job.error = Some(format!(
+    let failed = if chunk.failures >= MAX_CHUNK_FAILURES {
+        Some(format!(
             "frames {}-{} failed {} times; last error: {error}",
             chunk.start, chunk.end, chunk.failures
-        ));
+        ))
     } else if job.workers.values().all(|w| w.dropped) {
-        job.state = "failed".into();
-        job.error = Some(format!("no workers left; last error: {error}"));
+        Some(format!("no workers left; last error: {error}"))
+    } else {
+        None
+    };
+    let Some(reason) = failed else {
+        return Vec::new();
+    };
+    log(format!("{} failed: {reason}", attempt.job_id));
+    job.state = "failed".into();
+    job.error = Some(reason);
+    job.finished = Some(job.started.elapsed());
+    transfer::withdraw_scene(&job.scene_sha256, &job.token);
+    stop_attempts(sched, &attempt.job_id)
+}
+
+/// Remove every running chunk of a job; returns them to cancel.
+fn stop_attempts(sched: &mut Scheduler, job_id: &str) -> Vec<(String, String)> {
+    let ids: Vec<(String, String)> = sched
+        .attempts
+        .iter()
+        .filter(|(_, a)| a.job_id == job_id)
+        .map(|(id, a)| (id.clone(), a.worker.clone()))
+        .collect();
+    for (id, _) in &ids {
+        sched.attempts.remove(id);
     }
+    ids
 }
 
 /// Every chunk is in: join the frames into a video.
@@ -635,12 +776,14 @@ async fn finish_if_complete(job_id: &str) {
         (job.first, job.fps)
     };
     let dir = output_root().join(job_id);
+    let _ = std::fs::remove_dir_all(dir.join(".incoming"));
     let video = join_video(&dir, ready.0, ready.1).await;
     let mut sched = scheduler().lock().unwrap();
     let Some(job) = sched.jobs.get_mut(job_id) else {
         return;
     };
     job.finished = Some(job.started.elapsed());
+    transfer::withdraw_scene(&job.scene_sha256, &job.token);
     match video {
         Ok(path) => {
             job.state = "done".into();
@@ -757,7 +900,7 @@ pub async fn start_render(
         .await
         .map_err(|error| PluginError::internal(error.to_string()))?
         .map_err(|error| invalid(format!("{error:#}")))?;
-    transfer::offer_scene(&sha256, &scene);
+    let token = transfer::new_token();
 
     {
         let mut saved = saved_context().lock().unwrap();
@@ -772,7 +915,8 @@ pub async fn start_render(
     let blender_version = args
         .blender_version
         .clone()
-        .or_else(|| (!me.blender_version.is_empty()).then(|| me.blender_version.clone()));
+        .or_else(|| (!me.blender_version.is_empty()).then(|| me.blender_version.clone()))
+        .or_else(|| most_common_version(&scheduler().lock().unwrap()));
     let mut workers: BTreeMap<String, WorkerStats> = BTreeMap::new();
     let mut skipped: BTreeMap<String, String> = BTreeMap::new();
     {
@@ -820,9 +964,14 @@ pub async fn start_render(
             }
         )));
     }
-    let chunks = plan_chunks(args.start, end, args.chunk_size.unwrap_or(4));
+    let chunks = plan_chunks(
+        args.start,
+        end,
+        args.chunk_size.unwrap_or(4).clamp(1, MAX_CHUNK_FRAMES),
+    );
     let worker_names: Vec<String> = workers.keys().cloned().collect();
     let chunk_count = chunks.len();
+    transfer::offer_scene(&sha256, &scene, &token);
     scheduler().lock().unwrap().jobs.insert(
         job_id.clone(),
         RunJob {
@@ -831,6 +980,7 @@ pub async fn start_render(
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             scene,
+            token,
             blender_version: blender_version.clone(),
             scene_sha256: sha256.clone(),
             settings,
@@ -884,16 +1034,8 @@ pub fn cancel_render(args: CancelArgs) -> PluginResult<serde_json::Value> {
         }
         job.state = "cancelled".into();
         job.finished = Some(job.started.elapsed());
-        let ids: Vec<(String, String)> = sched
-            .attempts
-            .iter()
-            .filter(|(_, a)| a.job_id == args.job_id)
-            .map(|(id, a)| (id.clone(), a.worker.clone()))
-            .collect();
-        for (id, _) in &ids {
-            sched.attempts.remove(id);
-        }
-        ids
+        transfer::withdraw_scene(&job.scene_sha256, &job.token);
+        stop_attempts(&mut sched, &args.job_id)
     };
     log(format!(
         "{} cancelled; stopping {} chunk(s)",
@@ -925,8 +1067,9 @@ pub async fn workers() -> serde_json::Value {
             let value = match info {
                 Some(info) => {
                     let mut value = serde_json::to_value(info).unwrap_or_default();
-                    value["usable"] =
-                        serde_json::json!(unfit(Some(info), Some(&me.blender_version)).is_none());
+                    let wanted =
+                        (!me.blender_version.is_empty()).then_some(me.blender_version.as_str());
+                    value["usable"] = serde_json::json!(unfit(Some(info), wanted).is_none());
                     value
                 }
                 None => serde_json::json!({ "error": "older blender-mesh; reports nothing" }),
@@ -1015,6 +1158,7 @@ mod tests {
     fn job(workers: &[&str], start: u32, end: u32, size: u32) -> RunJob {
         RunJob {
             scene: "/s.blend".into(),
+            token: "t".repeat(64),
             blender_version: Some("5.3.1".into()),
             scene_sha256: "ab".repeat(32),
             scene_name: "s.blend".into(),
@@ -1162,5 +1306,88 @@ mod tests {
             sched.jobs["j"].chunks[0].state,
             ChunkState::Done { by: "fast".into() }
         );
+    }
+
+    fn done(attempt: &str, frames: &[&str]) -> JobDone {
+        JobDone {
+            job_id: attempt.into(),
+            ok: true,
+            frames: frames.iter().map(|f| f.to_string()).collect(),
+            seconds: 1.0,
+            error: None,
+            scene_transfer: None,
+        }
+    }
+
+    #[test]
+    fn results_must_come_from_the_assigned_worker_with_the_right_frames() {
+        let mut sched = Scheduler::default();
+        sched.jobs.insert("j".into(), job(&["peer"], 1, 2, 2));
+        let (attempt, ..) = assign(&mut sched).remove(0);
+        let good = ["frame_0001.png", "frame_0002.png"];
+        assert!(accept_done(&mut sched, &done(&attempt, &good), "intruder").is_err());
+        assert!(accept_done(&mut sched, &done(&attempt, &["frame_0001.png"]), "peer").is_err());
+        assert!(
+            accept_done(
+                &mut sched,
+                &done(&attempt, &["frame_0001.png", "frame_0099.png"]),
+                "peer"
+            )
+            .is_err()
+        );
+        let mut lying = done(&attempt, &good);
+        lying.seconds = f64::NAN;
+        let accepted = accept_done(&mut sched, &lying, "peer").unwrap();
+        assert!(accepted.seconds.is_finite() && accepted.seconds >= 0.0);
+        assert!(
+            accept_done(&mut sched, &done(&attempt, &good), "peer").is_err(),
+            "a second job_done for the same chunk is a duplicate"
+        );
+    }
+
+    #[test]
+    fn an_idle_fast_worker_is_found_even_if_a_slow_one_sorts_first() {
+        let mut sched = Scheduler::default();
+        // "a-slow" sorts before "b-fast"; both idle, nothing waiting, "c" busy.
+        let mut j = job(&["a-slow", "b-fast", "c"], 1, 1, 1);
+        j.workers.get_mut("a-slow").unwrap().frames = 1;
+        j.workers.get_mut("a-slow").unwrap().render_seconds = 100.0;
+        j.workers.get_mut("b-fast").unwrap().frames = 10;
+        j.workers.get_mut("b-fast").unwrap().render_seconds = 10.0;
+        j.workers.get_mut("c").unwrap().frames = 1;
+        j.workers.get_mut("c").unwrap().render_seconds = 50.0;
+        j.chunks[0].state = ChunkState::Running;
+        sched.jobs.insert("j".into(), j);
+        sched.attempts.insert(
+            "on-c".into(),
+            Attempt {
+                job_id: "j".into(),
+                chunk: 0,
+                worker: "c".into(),
+                started: Instant::now(),
+                fetching: false,
+            },
+        );
+        let picked = assign(&mut sched);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].1, "b-fast");
+    }
+
+    #[test]
+    fn a_failed_job_stops_its_other_chunks() {
+        let mut sched = Scheduler::default();
+        let mut j = job(&["p1", "p2"], 1, 2, 1);
+        j.chunks[0].failures = MAX_CHUNK_FAILURES - 1;
+        sched.jobs.insert("j".into(), j);
+        let started = assign(&mut sched);
+        assert_eq!(started.len(), 2);
+        let on_chunk0 = started.iter().find(|a| a.3 == 0).unwrap().0.clone();
+        let other = started.iter().find(|a| a.3 == 1).unwrap().clone();
+        let stop = record_failure(&mut sched, &on_chunk0, "boom", false);
+        assert_eq!(stop, [(other.0, other.1)]);
+        let job = &sched.jobs["j"];
+        assert_eq!(job.state, "failed");
+        assert!(job.finished.is_some());
+        assert!(sched.attempts.is_empty());
     }
 }

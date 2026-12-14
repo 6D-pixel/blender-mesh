@@ -176,6 +176,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "getrandom 0.4.3",
  "mesh-llm-plugin",
  "reqwest",
  "schemars",

@@ -8,10 +8,13 @@
 //!
 //! The coordinator renders its own chunks with the same [`run_blender`].
 
+use std::collections::HashMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 #[cfg(test)]
@@ -30,6 +33,10 @@ use crate::worker::{self, blender_exe, gpu_backend};
 pub const KIND_JOB: &str = "job";
 pub const KIND_JOB_DONE: &str = "job_done";
 pub const KIND_CANCEL: &str = "cancel";
+/// Most frames one chunk may ask for.
+pub const MAX_CHUNK_FRAMES: u32 = 10_000;
+/// A worker keeps rendered frames this long for the coordinator to fetch.
+const KEEP_RUNS: Duration = Duration::from_secs(3600);
 
 /// Coordinator → worker: stop rendering this job (another copy won, or the
 /// job was cancelled).
@@ -57,6 +64,20 @@ pub struct Job {
     /// version refuses the job, so every frame comes from the same Blender.
     #[serde(default)]
     pub blender_version: Option<String>,
+    /// The job's secret: the worker shows it to fetch the scene, and serves
+    /// the frames only to whoever shows it.
+    #[serde(default)]
+    pub token: String,
+}
+
+/// `frame_0060.png`: the name Blender gives frame 60 with `frame_####`.
+pub fn frame_name(frame: u32) -> String {
+    format!("frame_{frame:04}.png")
+}
+
+/// Every frame name a chunk `start..=end` must produce, in order.
+pub fn expected_frames(start: u32, end: u32) -> Vec<String> {
+    (start..=end).map(frame_name).collect()
 }
 
 /// Worker → coordinator: the job finished or failed.
@@ -145,6 +166,9 @@ pub fn blender_args(
     pattern.push("frame_####");
     let mut args: Vec<OsString> = vec![
         "-b".into(),
+        // Never run Python embedded in a received .blend, whatever the
+        // worker's Blender preferences say.
+        "--disable-autoexec".into(),
         scene.into(),
         "--python-exit-code".into(),
         "1".into(),
@@ -183,24 +207,33 @@ fn rendered_frames(dir: &Path) -> Vec<String> {
     frames
 }
 
-pub(crate) async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> {
-    if !safe_job_id(&job.job_id) {
-        bail!("bad job id {:?}", job.job_id);
-    }
+/// One Blender at a time per machine: chunks for different jobs (or this
+/// node's own) queue here instead of sharing the GPU.
+fn gpu_slot() -> &'static tokio::sync::Semaphore {
+    static SLOT: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SLOT.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+/// Render `job`'s frames of `scene` into `dir` (which must be new).
+/// Cancel by dropping the future: Blender is killed with it.
+pub(crate) async fn run_blender(job: &Job, scene: &Path, dir: &Path) -> Result<Vec<String>> {
     if job.end < job.start {
         bail!("end frame {} is before start frame {}", job.end, job.start);
+    }
+    let count = u64::from(job.end) - u64::from(job.start) + 1;
+    if count > u64::from(MAX_CHUNK_FRAMES) {
+        bail!("{count} frames in one chunk; the limit is {MAX_CHUNK_FRAMES}");
     }
     if let Err(error) = job.settings.validate() {
         bail!("bad render settings: {error}");
     }
-    let dir = work_root().join(&job.job_id);
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let _slot = gpu_slot().acquire().await.context("GPU slot")?;
     let exe = blender_exe();
-    let cancelled = worker::register(&job.job_id);
-    let child = tokio::process::Command::new(&exe)
+    let output = tokio::process::Command::new(&exe)
         .args(blender_args(
             &scene.to_string_lossy(),
-            &dir,
+            dir,
             job.start,
             job.end,
             &gpu_backend(),
@@ -209,25 +242,19 @@ pub(crate) async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> 
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        // Dropping the child (on cancel) kills Blender.
+        // Dropping the future (on cancel) kills Blender.
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("start Blender at {}", exe.display()));
-    let output = match child {
-        Ok(child) => tokio::select! {
-            output = child.wait_with_output() => output.context("wait for Blender"),
-            () = cancelled.notified() => Err(anyhow::anyhow!("cancelled")),
-        },
-        Err(error) => Err(error),
-    };
-    worker::unregister(&job.job_id);
-    let output = output?;
+        .with_context(|| format!("start Blender at {}", exe.display()))?
+        .wait_with_output()
+        .await
+        .context("wait for Blender")?;
     let mut log_text = output.stdout;
     log_text.extend_from_slice(&output.stderr);
     let _ = std::fs::write(dir.join("blender.log"), &log_text);
-    let frames = rendered_frames(&dir);
-    let expected = (job.end - job.start + 1) as usize;
-    if !output.status.success() || frames.len() != expected {
+    let frames = rendered_frames(dir);
+    let expected = expected_frames(job.start, job.end);
+    if !output.status.success() || frames != expected {
         let tail: String = String::from_utf8_lossy(&log_text)
             .lines()
             .rev()
@@ -238,14 +265,72 @@ pub(crate) async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> 
             .collect::<Vec<_>>()
             .join(" | ");
         bail!(
-            "Blender exited with {} and wrote {}/{} frames; log {}: {tail}",
+            "Blender exited with {} and wrote {}/{} expected frames: {tail}",
             output.status,
-            frames.len(),
-            expected,
-            dir.join("blender.log").display()
+            frames.iter().filter(|f| expected.contains(f)).count(),
+            expected.len(),
         );
     }
     Ok(frames)
+}
+
+/// Run `work` until it ends or `cancel` arrives for `key`; a cancel drops
+/// the work (killing its Blender). A second run with a key that is still
+/// running is refused.
+pub(crate) async fn cancellable<T>(key: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let Some(cancelled) = worker::register(key) else {
+        bail!("{key} is already running");
+    };
+    let result = tokio::select! {
+        result = work => result,
+        () = cancelled.notified() => Err(anyhow::anyhow!("cancelled")),
+    };
+    worker::unregister(key);
+    result
+}
+
+// ------------------------------------------------------------------ worker runs
+
+/// (job id, token) → folder with the frames, and when it finished.
+type Runs = HashMap<(String, String), (PathBuf, Instant)>;
+
+/// Rendered frames kept for the coordinator.
+fn runs() -> &'static Mutex<Runs> {
+    static RUNS: OnceLock<Mutex<Runs>> = OnceLock::new();
+    RUNS.get_or_init(Default::default)
+}
+
+/// The folder holding a finished job's frames, if `token` is that job's.
+pub(crate) fn run_dir(job_id: &str, token: &str) -> Option<PathBuf> {
+    runs()
+        .lock()
+        .unwrap()
+        .get(&(job_id.to_string(), token.to_string()))
+        .map(|(dir, _)| dir.clone())
+}
+
+/// A fresh folder for one render; never shared with another job.
+pub(crate) fn new_run_dir() -> PathBuf {
+    work_root().join("runs").join(new_id("r-"))
+}
+
+/// Forget runs older than [`KEEP_RUNS`] and delete their frames.
+fn sweep_runs() {
+    let old: Vec<PathBuf> = {
+        let mut runs = runs().lock().unwrap();
+        let expired: Vec<(String, String)> = runs
+            .iter()
+            .filter(|(_, (_, at))| at.elapsed() > KEEP_RUNS)
+            .map(|(key, _)| key.clone())
+            .collect();
+        expired
+            .into_iter()
+            .filter_map(|key| runs.remove(&key).map(|(dir, _)| dir))
+            .collect()
+    };
+    for dir in old {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 // ------------------------------------------------------------------ worker
@@ -273,7 +358,8 @@ pub(crate) fn refuse(job: &Job, me: &worker::WorkerInfo) -> Result<()> {
 /// Worker side of `cancel`.
 pub fn on_cancel(message: &proto::ChannelMessage) -> Result<()> {
     let cancel: Cancel = serde_json::from_slice(&message.body)?;
-    let was_running = worker::cancel(&cancel.job_id);
+    // Keyed by sender: a peer can only stop jobs it sent.
+    let was_running = worker::cancel(&format!("{}/{}", message.source_peer_id, cancel.job_id));
     log(format!(
         "cancel {} <- {}{}",
         cancel.job_id,
@@ -295,18 +381,39 @@ pub fn on_job(message: proto::ChannelMessage, mut context: PluginContext<'static
         job.start,
         job.end
     ));
+    sweep_runs();
+    let key = format!("{}/{}", message.source_peer_id, job.job_id);
     tokio::spawn(async move {
         let started = Instant::now();
         let mut scene_transfer = None;
-        let result = async {
+        let dir = new_run_dir();
+        let result = cancellable(&key, async {
+            if !safe_job_id(&job.job_id) || !transfer::safe_token(&job.token) {
+                bail!("bad job id or token");
+            }
             refuse(&job, &worker::local_info().await)?;
-            let (scene, how) =
-                transfer::ensure_scene(&mut context, &message.source_peer_id, &job.scene_sha256)
-                    .await?;
+            let (scene, how) = transfer::ensure_scene(
+                &mut context.owned(),
+                &message.source_peer_id,
+                &job.scene_sha256,
+                &job.token,
+            )
+            .await?;
             scene_transfer = Some(how);
-            run_blender(&job, &scene).await
-        }
+            run_blender(&job, &scene, &dir).await
+        })
         .await;
+        match &result {
+            Ok(_) => {
+                runs().lock().unwrap().insert(
+                    (job.job_id.clone(), job.token.clone()),
+                    (dir, Instant::now()),
+                );
+            }
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
         let seconds = started.elapsed().as_secs_f64();
         let done = match result {
             Ok(frames) => {
@@ -365,10 +472,11 @@ mod tests {
             &RenderSettings::default(),
         );
         let args: Vec<String> = args.into_iter().map(|a| a.into_string().unwrap()).collect();
-        assert_eq!(&args[..2], ["-b", "/s/scene.blend"]);
-        assert!(args[5].contains("compute_device_type = 'CUDA'"));
+        // Embedded Python stays off: the flag comes before the scene loads.
+        assert_eq!(&args[..3], ["-b", "--disable-autoexec", "/s/scene.blend"]);
+        assert!(args[6].contains("compute_device_type = 'CUDA'"));
         let sep = std::path::MAIN_SEPARATOR;
-        assert_eq!(args[7], format!("/w/job-1{sep}frame_####"));
+        assert_eq!(args[8], format!("/w/job-1{sep}frame_####"));
         assert_eq!(&args[args.len() - 5..], ["-s", "5", "-e", "9", "-a"]);
     }
 
@@ -380,9 +488,9 @@ mod tests {
         };
         let args = blender_args("/s.blend", Path::new("/w"), 1, 1, "METAL", &settings);
         let args: Vec<String> = args.into_iter().map(|a| a.into_string().unwrap()).collect();
-        assert_eq!(args[6], "--python-expr");
-        assert!(args[7].contains("s.cycles.samples = 16"));
-        assert_eq!(args[8], "-o");
+        assert_eq!(args[7], "--python-expr");
+        assert!(args[8].contains("s.cycles.samples = 16"));
+        assert_eq!(args[9], "-o");
     }
 
     #[test]
@@ -409,6 +517,7 @@ mod tests {
                 ..Default::default()
             },
             blender_version: Some("5.3.1".into()),
+            token: "ab".repeat(32),
         };
         let message = json_channel_message(CHANNEL, "worker", KIND_JOB, &job).unwrap();
         assert_eq!(message.target_peer_id, "worker");
@@ -443,6 +552,7 @@ mod tests {
             end: 1,
             settings: RenderSettings::default(),
             blender_version: Some("5.3.1".into()),
+            token: "ab".repeat(32),
         };
         let mut me = worker::WorkerInfo {
             worker: false,
@@ -469,5 +579,55 @@ mod tests {
             ..job
         };
         assert!(refuse(&any, &me).is_ok());
+    }
+
+    #[test]
+    fn expected_frames_match_blenders_names() {
+        assert_eq!(
+            expected_frames(9, 11),
+            ["frame_0009.png", "frame_0010.png", "frame_0011.png"]
+        );
+        assert_eq!(frame_name(12345), "frame_12345.png");
+    }
+
+    #[test]
+    fn huge_or_reversed_chunks_are_refused_before_blender_runs() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = Job {
+            job_id: "j".into(),
+            scene_sha256: String::new(),
+            scene_name: String::new(),
+            start: 0,
+            end: u32::MAX,
+            settings: RenderSettings::default(),
+            blender_version: None,
+            token: String::new(),
+        };
+        let error = rt
+            .block_on(run_blender(&job, Path::new("/none.blend"), dir.path()))
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        job.start = 5;
+        job.end = 4;
+        assert!(
+            rt.block_on(run_blender(&job, Path::new("/none.blend"), dir.path()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn frames_are_served_only_with_the_jobs_token() {
+        let dir = PathBuf::from("/w/r-1");
+        runs()
+            .lock()
+            .unwrap()
+            .insert(("job-a".into(), "t1".into()), (dir.clone(), Instant::now()));
+        assert_eq!(run_dir("job-a", "t1"), Some(dir));
+        assert_eq!(run_dir("job-a", "t2"), None);
+        assert_eq!(run_dir("job-b", "t1"), None);
     }
 }
