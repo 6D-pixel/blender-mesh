@@ -29,6 +29,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::render::{CHANNEL, log, now_ms, short};
+use crate::settings::RenderSettings;
 use crate::transfer::{self, Want};
 
 pub const KIND_JOB: &str = "job";
@@ -46,6 +47,9 @@ pub struct Job {
     pub scene_name: String,
     pub start: u32,
     pub end: u32,
+    /// Overrides for the scene's render settings, the same for every worker.
+    #[serde(default)]
+    pub settings: RenderSettings,
 }
 
 /// Worker → coordinator: the job finished or failed.
@@ -73,6 +77,9 @@ pub struct RenderArgs {
     pub end: Option<u32>,
     /// Worker peer id; defaults to the only connected peer.
     pub peer_id: Option<String>,
+    /// Override render settings (engine, samples, resolution, denoise);
+    /// anything left out keeps the scene's own value.
+    pub settings: Option<RenderSettings>,
 }
 
 /// Input of the `render_status` tool.
@@ -91,6 +98,7 @@ pub struct JobStatus {
     pub start: u32,
     pub end: u32,
     pub state: String,
+    pub settings: RenderSettings,
     pub scene_transfer: Option<String>,
     pub render_seconds: Option<f64>,
     pub saved: Vec<String>,
@@ -203,25 +211,33 @@ fn gpu_python(backend: &str) -> String {
     )
 }
 
-/// Arguments for `blender`: open the scene headless, switch to the GPU, render
-/// frames `start..=end` as PNGs into `out_dir/frame_####.png`.
+/// Arguments for `blender`: open the scene headless, switch to the GPU, apply
+/// the job's render settings, render frames `start..=end` as PNGs into
+/// `out_dir/frame_####.png`.
 pub fn blender_args(
     scene: &str,
     out_dir: &Path,
     start: u32,
     end: u32,
     backend: &str,
+    settings: &RenderSettings,
 ) -> Vec<OsString> {
     let mut pattern = out_dir.as_os_str().to_owned();
     pattern.push(std::path::MAIN_SEPARATOR_STR);
     pattern.push("frame_####");
-    vec![
+    let mut args: Vec<OsString> = vec![
         "-b".into(),
         scene.into(),
         "--python-exit-code".into(),
         "1".into(),
         "--python-expr".into(),
         gpu_python(backend).into(),
+    ];
+    if let Some(python) = settings.python() {
+        args.push("--python-expr".into());
+        args.push(python.into());
+    }
+    args.extend::<[OsString; 11]>([
         "-o".into(),
         pattern,
         "-F".into(),
@@ -233,7 +249,8 @@ pub fn blender_args(
         "-e".into(),
         end.to_string().into(),
         "-a".into(),
-    ]
+    ]);
+    args
 }
 
 fn rendered_frames(dir: &Path) -> Vec<String> {
@@ -255,6 +272,9 @@ async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> {
     if job.end < job.start {
         bail!("end frame {} is before start frame {}", job.end, job.start);
     }
+    if let Err(error) = job.settings.validate() {
+        bail!("bad render settings: {error}");
+    }
     let dir = work_root().join(&job.job_id);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let exe = blender_exe();
@@ -265,6 +285,7 @@ async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> {
             job.start,
             job.end,
             &gpu_backend(),
+            &job.settings,
         ))
         .stdin(std::process::Stdio::null())
         .output()
@@ -323,6 +344,8 @@ pub async fn start_render(
             }
         }
     };
+    let settings = args.settings.unwrap_or_default();
+    settings.validate().map_err(PluginError::invalid_params)?;
     let scene = PathBuf::from(&args.scene);
     let hash_path = scene.clone();
     let sha256 = tokio::task::spawn_blocking(move || transfer::sha256_file(&hash_path))
@@ -339,6 +362,7 @@ pub async fn start_render(
             .unwrap_or_default(),
         start: args.start,
         end,
+        settings,
     };
     jobs().lock().unwrap().insert(
         job.job_id.clone(),
@@ -348,6 +372,7 @@ pub async fn start_render(
             start: job.start,
             end: job.end,
             state: "sent".into(),
+            settings: job.settings.clone(),
             scene_transfer: None,
             render_seconds: None,
             saved: Vec::new(),
@@ -371,6 +396,7 @@ pub async fn start_render(
         "worker": peer_id,
         "frames": format!("{}-{}", job.start, job.end),
         "scene_sha256": job.scene_sha256,
+        "settings": job.settings,
         "output": output_root().join(&job.job_id).display().to_string(),
         "next": "check progress with the render_status tool",
     }))
@@ -553,13 +579,33 @@ mod tests {
 
     #[test]
     fn blender_args_render_range_on_gpu() {
-        let args = blender_args("/s/scene.blend", Path::new("/w/job-1"), 5, 9, "CUDA");
+        let args = blender_args(
+            "/s/scene.blend",
+            Path::new("/w/job-1"),
+            5,
+            9,
+            "CUDA",
+            &RenderSettings::default(),
+        );
         let args: Vec<String> = args.into_iter().map(|a| a.into_string().unwrap()).collect();
         assert_eq!(&args[..2], ["-b", "/s/scene.blend"]);
         assert!(args[5].contains("compute_device_type = 'CUDA'"));
         let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(args[7], format!("/w/job-1{sep}frame_####"));
         assert_eq!(&args[args.len() - 5..], ["-s", "5", "-e", "9", "-a"]);
+    }
+
+    #[test]
+    fn settings_add_a_second_python_step_before_output() {
+        let settings = RenderSettings {
+            samples: Some(16),
+            ..Default::default()
+        };
+        let args = blender_args("/s.blend", Path::new("/w"), 1, 1, "METAL", &settings);
+        let args: Vec<String> = args.into_iter().map(|a| a.into_string().unwrap()).collect();
+        assert_eq!(args[6], "--python-expr");
+        assert!(args[7].contains("s.cycles.samples = 16"));
+        assert_eq!(args[8], "-o");
     }
 
     #[test]
@@ -581,6 +627,10 @@ mod tests {
             scene_name: "s.blend".into(),
             start: 1,
             end: 3,
+            settings: RenderSettings {
+                samples: Some(8),
+                ..Default::default()
+            },
         };
         let message = json_channel_message(CHANNEL, "worker", KIND_JOB, &job).unwrap();
         assert_eq!(message.target_peer_id, "worker");
