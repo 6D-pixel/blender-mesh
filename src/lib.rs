@@ -13,6 +13,7 @@
 pub mod job;
 pub mod render;
 mod server;
+pub mod settings;
 pub mod transfer;
 
 use std::time::Duration;
