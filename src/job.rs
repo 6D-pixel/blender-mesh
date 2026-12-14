@@ -1,36 +1,30 @@
-//! Render jobs: Phase 2 (one remote render) and Phase 3 (the scene is sent
-//! automatically, cached by hash).
+//! Worker side of a render: run Blender for one chunk of frames.
 //!
-//! 1. Someone calls the `render` tool on the coordinator
-//!    (`mesh-llm plugins call blender-mesh render --input '{...}'`) with a
-//!    `.blend` on the coordinator. The coordinator hashes it (SHA-256), offers
-//!    it for download, and sends a `job` message (hash, frame range) to one
-//!    worker on the `render` channel.
-//! 2. The worker uses its cached copy of that hash, or pulls the scene from the
-//!    coordinator over a mesh stream (see [`crate::transfer`]). It starts
-//!    headless Blender for the range on its GPU, then answers `job_done` (the
-//!    frame file names, or the error).
-//! 3. The coordinator pulls each frame over a mesh stream and saves it under
-//!    its output folder.
+//! The coordinator ([`crate::schedule`]) sends a `job` message for each chunk
+//! (scene hash, frame range, render settings). The worker uses its cached copy
+//! of the scene or pulls it from the coordinator ([`crate::transfer`]), runs
+//! headless Blender on its GPU, then answers `job_done` with the frame file
+//! names or the error. The coordinator then pulls the frames.
+//!
+//! The coordinator renders its own chunks with the same [`run_blender`].
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+#[cfg(test)]
+use mesh_llm_plugin::json_channel_message;
 use mesh_llm_plugin::proto;
-use mesh_llm_plugin::{
-    PluginContext, PluginError, PluginResult, json_channel_message, json_reply_channel_message,
-};
-use schemars::JsonSchema;
+use mesh_llm_plugin::{PluginContext, json_reply_channel_message};
 use serde::{Deserialize, Serialize};
 
-use crate::render::{CHANNEL, log, now_ms, short};
+#[cfg(test)]
+use crate::render::CHANNEL;
+use crate::render::{log, now_ms, short};
 use crate::settings::RenderSettings;
-use crate::transfer::{self, Want};
+use crate::transfer;
 
 pub const KIND_JOB: &str = "job";
 pub const KIND_JOB_DONE: &str = "job_done";
@@ -66,70 +60,7 @@ pub struct JobDone {
     pub scene_transfer: Option<String>,
 }
 
-/// Input of the `render` tool.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct RenderArgs {
-    /// Path of the .blend file on this machine; it is sent to the worker.
-    pub scene: String,
-    /// First frame to render.
-    pub start: u32,
-    /// Last frame to render; defaults to `start`.
-    pub end: Option<u32>,
-    /// Worker peer id; defaults to the only connected peer.
-    pub peer_id: Option<String>,
-    /// Override render settings (engine, samples, resolution, denoise);
-    /// anything left out keeps the scene's own value.
-    pub settings: Option<RenderSettings>,
-}
-
-/// Input of the `render_status` tool.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct StatusArgs {
-    /// Show one job; all jobs when empty.
-    pub job_id: Option<String>,
-}
-
-// ------------------------------------------------------------------ state
-
-#[derive(Debug, Clone, Serialize)]
-pub struct JobStatus {
-    pub peer_id: String,
-    pub scene: String,
-    pub start: u32,
-    pub end: u32,
-    pub state: String,
-    pub settings: RenderSettings,
-    pub scene_transfer: Option<String>,
-    pub render_seconds: Option<f64>,
-    pub saved: Vec<String>,
-    pub error: Option<String>,
-}
-
-fn peers() -> &'static Mutex<BTreeSet<String>> {
-    static PEERS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
-    PEERS.get_or_init(Default::default)
-}
-
-fn jobs() -> &'static Mutex<BTreeMap<String, JobStatus>> {
-    static JOBS: OnceLock<Mutex<BTreeMap<String, JobStatus>>> = OnceLock::new();
-    JOBS.get_or_init(Default::default)
-}
-
-pub fn peer_up(peer_id: &str) {
-    peers().lock().unwrap().insert(peer_id.to_string());
-}
-
-pub fn peer_down(peer_id: &str) {
-    peers().lock().unwrap().remove(peer_id);
-}
-
-fn update_job(job_id: &str, change: impl FnOnce(&mut JobStatus)) {
-    if let Some(status) = jobs().lock().unwrap().get_mut(job_id) {
-        change(status);
-    }
-}
-
-fn new_id(prefix: &str) -> String {
+pub(crate) fn new_id(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     format!(
         "{prefix}{:x}-{}",
@@ -147,7 +78,7 @@ fn home() -> PathBuf {
 }
 
 /// Where the coordinator saves frames: `BLENDER_MESH_OUTPUT` or `~/blender-mesh-output`.
-fn output_root() -> PathBuf {
+pub(crate) fn output_root() -> PathBuf {
     std::env::var_os("BLENDER_MESH_OUTPUT")
         .map_or_else(|| home().join("blender-mesh-output"), PathBuf::from)
 }
@@ -265,7 +196,7 @@ fn rendered_frames(dir: &Path) -> Vec<String> {
     frames
 }
 
-async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> {
+pub(crate) async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> {
     if !safe_job_id(&job.job_id) {
         bail!("bad job id {:?}", job.job_id);
     }
@@ -315,194 +246,6 @@ async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> {
         );
     }
     Ok(frames)
-}
-
-// ------------------------------------------------------------------ coordinator
-
-/// `render` tool: send a job to a worker. Returns at once; the frames arrive later.
-pub async fn start_render(
-    args: RenderArgs,
-    context: &mut PluginContext<'_>,
-) -> PluginResult<serde_json::Value> {
-    let end = args.end.unwrap_or(args.start);
-    if end < args.start {
-        return Err(PluginError::invalid_params("end must not be before start"));
-    }
-    let peer_id = match args.peer_id {
-        Some(peer) => peer,
-        None => {
-            let peers = peers().lock().unwrap();
-            match peers.len() {
-                1 => peers.iter().next().cloned().unwrap_or_default(),
-                0 => return Err(PluginError::invalid_params("no worker is connected")),
-                _ => {
-                    return Err(PluginError::invalid_params(format!(
-                        "several peers are connected, pass peer_id: {:?}",
-                        *peers
-                    )));
-                }
-            }
-        }
-    };
-    let settings = args.settings.unwrap_or_default();
-    settings.validate().map_err(PluginError::invalid_params)?;
-    let scene = PathBuf::from(&args.scene);
-    let hash_path = scene.clone();
-    let sha256 = tokio::task::spawn_blocking(move || transfer::sha256_file(&hash_path))
-        .await
-        .map_err(|error| PluginError::internal(error.to_string()))?
-        .map_err(|error| PluginError::invalid_params(format!("{error:#}")))?;
-    transfer::offer_scene(&sha256, &scene);
-    let job = Job {
-        job_id: new_id("job-"),
-        scene_sha256: sha256,
-        scene_name: scene
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        start: args.start,
-        end,
-        settings,
-    };
-    jobs().lock().unwrap().insert(
-        job.job_id.clone(),
-        JobStatus {
-            peer_id: peer_id.clone(),
-            scene: args.scene.clone(),
-            start: job.start,
-            end: job.end,
-            state: "sent".into(),
-            settings: job.settings.clone(),
-            scene_transfer: None,
-            render_seconds: None,
-            saved: Vec::new(),
-            error: None,
-        },
-    );
-    let message = json_channel_message(CHANNEL, &peer_id, KIND_JOB, &job)
-        .map_err(|error| PluginError::internal(error.to_string()))?;
-    context.send_channel_message(message).await?;
-    log(format!(
-        "job {} -> {}: {} ({}) frames {}-{}",
-        job.job_id,
-        short(&peer_id),
-        job.scene_name,
-        &job.scene_sha256[..12],
-        job.start,
-        job.end
-    ));
-    Ok(serde_json::json!({
-        "job_id": job.job_id,
-        "worker": peer_id,
-        "frames": format!("{}-{}", job.start, job.end),
-        "scene_sha256": job.scene_sha256,
-        "settings": job.settings,
-        "output": output_root().join(&job.job_id).display().to_string(),
-        "next": "check progress with the render_status tool",
-    }))
-}
-
-/// `render_status` tool.
-pub fn status(args: StatusArgs) -> serde_json::Value {
-    let jobs = jobs().lock().unwrap();
-    match args.job_id {
-        Some(id) => serde_json::to_value(jobs.get(&id)).unwrap_or_default(),
-        None => serde_json::to_value(&*jobs).unwrap_or_default(),
-    }
-}
-
-/// Coordinator side of `job_done`: fetch every frame over a mesh stream.
-pub fn on_job_done(done: JobDone, worker: String, context: PluginContext<'static>) {
-    if !done.ok {
-        log(format!(
-            "job {} failed on {}: {}",
-            done.job_id,
-            short(&worker),
-            done.error.as_deref().unwrap_or("unknown error")
-        ));
-        update_job(&done.job_id, |job| {
-            job.state = "failed".into();
-            job.error = done.error.clone();
-            job.scene_transfer = done.scene_transfer.clone();
-        });
-        return;
-    }
-    log(format!(
-        "job {} rendered on {} in {:.1} s (scene {}): {} frames, fetching",
-        done.job_id,
-        short(&worker),
-        done.seconds,
-        done.scene_transfer.as_deref().unwrap_or("?"),
-        done.frames.len()
-    ));
-    update_job(&done.job_id, |job| {
-        job.state = "fetching".into();
-        job.scene_transfer = done.scene_transfer.clone();
-        job.render_seconds = Some(done.seconds);
-    });
-    tokio::spawn(async move {
-        let mut context = context;
-        let mut failed = None;
-        for frame in &done.frames {
-            match fetch_frame(&mut context, &worker, &done.job_id, frame).await {
-                Ok(path) => update_job(&done.job_id, |job| {
-                    job.saved.push(path.display().to_string())
-                }),
-                Err(error) => {
-                    log(format!(
-                        "frame {frame} of {} failed: {error:#}",
-                        done.job_id
-                    ));
-                    failed = Some(format!("{frame}: {error:#}"));
-                    break;
-                }
-            }
-        }
-        update_job(&done.job_id, |job| match failed {
-            Some(error) => {
-                job.state = "failed".into();
-                job.error = Some(error);
-            }
-            None => job.state = "done".into(),
-        });
-        if let Some(job) = jobs().lock().unwrap().get(&done.job_id) {
-            log(format!(
-                "job {} {}: {} frames saved",
-                done.job_id,
-                job.state,
-                job.saved.len()
-            ));
-        }
-    });
-}
-
-async fn fetch_frame(
-    context: &mut PluginContext<'static>,
-    worker: &str,
-    job_id: &str,
-    frame: &str,
-) -> Result<PathBuf> {
-    if !safe_job_id(job_id) || !safe_frame_name(frame) {
-        bail!("refusing unsafe name {job_id}/{frame}");
-    }
-    let started = Instant::now();
-    let want = Want::Frame {
-        job_id: job_id.to_string(),
-        frame: frame.to_string(),
-    };
-    let bytes = transfer::fetch(context, worker, &want).await?;
-    let dir = output_root().join(job_id);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(frame);
-    std::fs::write(&path, &bytes)?;
-    log(format!(
-        "frame {frame} <- {}: {} KB in {} ms -> {}",
-        short(worker),
-        bytes.len() / 1024,
-        started.elapsed().as_millis(),
-        path.display()
-    ));
-    Ok(path)
 }
 
 // ------------------------------------------------------------------ worker

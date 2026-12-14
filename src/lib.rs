@@ -6,12 +6,14 @@
 //! (see [`render`]). It also binds a loopback HTTP health server that answers
 //! host health checks.
 //!
-//! Phases 2-3 (remote render): the `render` tool sends a job to a worker,
-//! which pulls the scene (cached by hash), runs headless Blender and streams
-//! the frames back (see [`job`] and [`transfer`]).
+//! Phases 2-4 (rendering): the `render` tool splits a frame range into chunks
+//! and hands them to every worker, this node included ([`schedule`]). Workers
+//! pull the scene (cached by hash), run headless Blender ([`job`]) and stream
+//! the frames back ([`transfer`]); ffmpeg joins them into a video.
 
 pub mod job;
 pub mod render;
+pub mod schedule;
 mod server;
 pub mod settings;
 pub mod transfer;
@@ -76,13 +78,13 @@ async fn run_async(args: Args) -> Result<()> {
         ],
         mcp: [
             mcp::tool("render")
-                .description("Render frames of a .blend scene on a worker's GPU and save them on this machine. The scene is sent to the worker unless it already has it.")
-                .input::<job::RenderArgs>()
-                .handle(|args, context| Box::pin(job::start_render(args, context))),
+                .description("Render a frame range of a .blend scene split across every machine running blender-mesh (this one included), then join the frames into video.mp4.")
+                .input::<schedule::RenderArgs>()
+                .handle(|args, context| Box::pin(schedule::start_render(args, context))),
             mcp::tool("render_status")
                 .description("Show render jobs started from this machine and the frames saved so far.")
-                .input::<job::StatusArgs>()
-                .handle(|args, _context| Box::pin(async move { Ok(job::status(args)) })),
+                .input::<schedule::StatusArgs>()
+                .handle(|args, _context| Box::pin(async move { Ok(schedule::status(args)) })),
         ],
         health: move |_context| {
             let health_url = health_url.clone();

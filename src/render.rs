@@ -94,14 +94,13 @@ pub fn on_mesh_event<'a>(
                 if peer.peer_id.is_empty() || peer.peer_id == event.local_peer_id {
                     return Ok(());
                 }
-                crate::job::peer_up(&peer.peer_id);
                 context
                     .send_channel_message(ping_message(&peer.peer_id, now_ms())?)
                     .await?;
                 log(format!("ping -> {}", short(&peer.peer_id)));
             }
             Kind::PeerDown => {
-                crate::job::peer_down(&peer.peer_id);
+                crate::schedule::peer_down(&peer.peer_id);
                 log(format!("peer down: {}", peer.peer_id));
             }
             _ => {}
@@ -119,12 +118,14 @@ pub fn on_channel_message<'a>(
         match message.message_kind.as_str() {
             KIND_PING => {
                 log(format!("ping <- {}", short(&message.source_peer_id)));
+                crate::schedule::peer_has_plugin(&message.source_peer_id);
                 if let Some(reply) = reply_to(&message)? {
                     context.send_channel_message(reply).await?;
                 }
             }
             KIND_PONG => {
                 let pong: Pong = serde_json::from_slice(&message.body)?;
+                crate::schedule::peer_has_plugin(&message.source_peer_id);
                 log(format!(
                     "pong <- {} rtt={} ms",
                     short(&message.source_peer_id),
@@ -134,7 +135,7 @@ pub fn on_channel_message<'a>(
             crate::job::KIND_JOB => crate::job::on_job(message, context.owned())?,
             crate::job::KIND_JOB_DONE => {
                 let done: crate::job::JobDone = serde_json::from_slice(&message.body)?;
-                crate::job::on_job_done(done, message.source_peer_id.clone(), context.owned());
+                crate::schedule::on_job_done(done, message.source_peer_id.clone());
             }
             other => log(format!(
                 "ignoring {CHANNEL} message kind {other:?} from {}",
