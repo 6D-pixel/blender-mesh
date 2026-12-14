@@ -178,6 +178,7 @@ dependencies = [
  "clap",
  "mesh-llm-plugin",
  "reqwest",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",
