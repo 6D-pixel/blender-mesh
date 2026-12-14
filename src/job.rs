@@ -1,18 +1,17 @@
-//! Phase 2: one remote render, with the scene copied to the worker by hand.
+//! Render jobs: Phase 2 (one remote render) and Phase 3 (the scene is sent
+//! automatically, cached by hash).
 //!
 //! 1. Someone calls the `render` tool on the coordinator
-//!    (`mesh-llm plugins call blender-mesh render --input '{...}'`).
-//!    The coordinator sends a `job` message (scene path on the worker, frame
-//!    range) to one worker on the `render` channel.
-//! 2. The worker starts headless Blender for that range on its GPU, then
-//!    answers with `job_done` (the frame file names, or the error).
-//! 3. For each frame, the coordinator opens a mesh stream to the worker. The
-//!    worker's host hands the stream to this plugin (`on_open_stream`), which
-//!    writes the PNG into it: an 8-byte length, then the bytes. The coordinator
-//!    saves the frame under its output folder.
-//!
-//! Mesh streams are one-way by default: bytes flow from the side that accepts
-//! the stream (the worker) to the side that opened it (the coordinator).
+//!    (`mesh-llm plugins call blender-mesh render --input '{...}'`) with a
+//!    `.blend` on the coordinator. The coordinator hashes it (SHA-256), offers
+//!    it for download, and sends a `job` message (hash, frame range) to one
+//!    worker on the `render` channel.
+//! 2. The worker uses its cached copy of that hash, or pulls the scene from the
+//!    coordinator over a mesh stream (see [`crate::transfer`]). It starts
+//!    headless Blender for the range on its GPU, then answers `job_done` (the
+//!    frame file names, or the error).
+//! 3. The coordinator pulls each frame over a mesh stream and saves it under
+//!    its output folder.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -22,31 +21,29 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use mesh_llm_plugin::proto::{self, StreamMode, StreamPurpose};
+use mesh_llm_plugin::proto;
 use mesh_llm_plugin::{
-    PluginContext, PluginError, PluginResult, bind_side_stream, json_channel_message,
-    json_reply_channel_message,
+    PluginContext, PluginError, PluginResult, json_channel_message, json_reply_channel_message,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::render::{CHANNEL, log, now_ms, short};
+use crate::transfer::{self, Want};
 
 pub const KIND_JOB: &str = "job";
 pub const KIND_JOB_DONE: &str = "job_done";
-const PLUGIN_NAME: &str = "blender-mesh";
-/// Frames larger than this are refused (a 4K PNG is ~30 MB).
-const MAX_FRAME_BYTES: u64 = 512 * 1024 * 1024;
 
 // ------------------------------------------------------------------ messages
 
-/// Coordinator → worker: render these frames of a scene already on the worker.
+/// Coordinator → worker: render these frames of a scene.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub job_id: String,
-    /// Path of the .blend file on the worker.
-    pub scene: String,
+    /// SHA-256 of the .blend; the worker pulls it from the coordinator unless cached.
+    pub scene_sha256: String,
+    /// File name, for logs only.
+    pub scene_name: String,
     pub start: u32,
     pub end: u32,
 }
@@ -60,19 +57,15 @@ pub struct JobDone {
     pub frames: Vec<String>,
     pub seconds: f64,
     pub error: Option<String>,
-}
-
-/// Sent as the mesh stream's `metadata_json`: which frame to send back.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FrameRequest {
-    pub job_id: String,
-    pub frame: String,
+    /// "cached" or "fetched N MB in M ms".
+    #[serde(default)]
+    pub scene_transfer: Option<String>,
 }
 
 /// Input of the `render` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RenderArgs {
-    /// Path of the .blend file on the worker (copy it there first).
+    /// Path of the .blend file on this machine; it is sent to the worker.
     pub scene: String,
     /// First frame to render.
     pub start: u32,
@@ -98,6 +91,7 @@ pub struct JobStatus {
     pub start: u32,
     pub end: u32,
     pub state: String,
+    pub scene_transfer: Option<String>,
     pub render_seconds: Option<f64>,
     pub saved: Vec<String>,
     pub error: Option<String>,
@@ -151,7 +145,7 @@ fn output_root() -> PathBuf {
 }
 
 /// Where the worker renders: `BLENDER_MESH_WORK` or `<temp>/blender-mesh-jobs`.
-fn work_root() -> PathBuf {
+pub(crate) fn work_root() -> PathBuf {
     std::env::var_os("BLENDER_MESH_WORK").map_or_else(
         || std::env::temp_dir().join("blender-mesh-jobs"),
         PathBuf::from,
@@ -185,7 +179,7 @@ fn gpu_backend() -> String {
 }
 
 /// Only plain ids and `frame_<digits>.png` names may name files on disk.
-fn safe_job_id(job_id: &str) -> bool {
+pub(crate) fn safe_job_id(job_id: &str) -> bool {
     !job_id.is_empty()
         && job_id.len() <= 64
         && job_id
@@ -193,7 +187,7 @@ fn safe_job_id(job_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn safe_frame_name(name: &str) -> bool {
+pub(crate) fn safe_frame_name(name: &str) -> bool {
     name.strip_prefix("frame_")
         .and_then(|rest| rest.strip_suffix(".png"))
         .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
@@ -254,22 +248,19 @@ fn rendered_frames(dir: &Path) -> Vec<String> {
     frames
 }
 
-async fn run_blender(job: &Job) -> Result<Vec<String>> {
+async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> {
     if !safe_job_id(&job.job_id) {
         bail!("bad job id {:?}", job.job_id);
     }
     if job.end < job.start {
         bail!("end frame {} is before start frame {}", job.end, job.start);
     }
-    if !Path::new(&job.scene).is_file() {
-        bail!("scene not found on this machine: {}", job.scene);
-    }
     let dir = work_root().join(&job.job_id);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let exe = blender_exe();
     let output = tokio::process::Command::new(&exe)
         .args(blender_args(
-            &job.scene,
+            &scene.to_string_lossy(),
             &dir,
             job.start,
             job.end,
@@ -332,9 +323,20 @@ pub async fn start_render(
             }
         }
     };
+    let scene = PathBuf::from(&args.scene);
+    let hash_path = scene.clone();
+    let sha256 = tokio::task::spawn_blocking(move || transfer::sha256_file(&hash_path))
+        .await
+        .map_err(|error| PluginError::internal(error.to_string()))?
+        .map_err(|error| PluginError::invalid_params(format!("{error:#}")))?;
+    transfer::offer_scene(&sha256, &scene);
     let job = Job {
         job_id: new_id("job-"),
-        scene: args.scene,
+        scene_sha256: sha256,
+        scene_name: scene
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         start: args.start,
         end,
     };
@@ -342,10 +344,11 @@ pub async fn start_render(
         job.job_id.clone(),
         JobStatus {
             peer_id: peer_id.clone(),
-            scene: job.scene.clone(),
+            scene: args.scene.clone(),
             start: job.start,
             end: job.end,
             state: "sent".into(),
+            scene_transfer: None,
             render_seconds: None,
             saved: Vec::new(),
             error: None,
@@ -355,10 +358,11 @@ pub async fn start_render(
         .map_err(|error| PluginError::internal(error.to_string()))?;
     context.send_channel_message(message).await?;
     log(format!(
-        "job {} -> {}: {} frames {}-{}",
+        "job {} -> {}: {} ({}) frames {}-{}",
         job.job_id,
         short(&peer_id),
-        job.scene,
+        job.scene_name,
+        &job.scene_sha256[..12],
         job.start,
         job.end
     ));
@@ -366,6 +370,7 @@ pub async fn start_render(
         "job_id": job.job_id,
         "worker": peer_id,
         "frames": format!("{}-{}", job.start, job.end),
+        "scene_sha256": job.scene_sha256,
         "output": output_root().join(&job.job_id).display().to_string(),
         "next": "check progress with the render_status tool",
     }))
@@ -392,18 +397,21 @@ pub fn on_job_done(done: JobDone, worker: String, context: PluginContext<'static
         update_job(&done.job_id, |job| {
             job.state = "failed".into();
             job.error = done.error.clone();
+            job.scene_transfer = done.scene_transfer.clone();
         });
         return;
     }
     log(format!(
-        "job {} rendered on {} in {:.1} s: {} frames, fetching",
+        "job {} rendered on {} in {:.1} s (scene {}): {} frames, fetching",
         done.job_id,
         short(&worker),
         done.seconds,
+        done.scene_transfer.as_deref().unwrap_or("?"),
         done.frames.len()
     ));
     update_job(&done.job_id, |job| {
         job.state = "fetching".into();
+        job.scene_transfer = done.scene_transfer.clone();
         job.render_seconds = Some(done.seconds);
     });
     tokio::spawn(async move {
@@ -452,31 +460,11 @@ async fn fetch_frame(
         bail!("refusing unsafe name {job_id}/{frame}");
     }
     let started = Instant::now();
-    let request = proto::OpenMeshStreamRequest {
-        stream_id: new_id("frame-"),
-        target_peer_id: worker.to_string(),
-        channel: CHANNEL.to_string(),
-        purpose: StreamPurpose::BulkTransfer as i32,
-        mode: StreamMode::RawBytes as i32,
-        bidirectional: false,
-        content_type: Some("image/png".into()),
-        metadata_json: Some(serde_json::to_string(&FrameRequest {
-            job_id: job_id.to_string(),
-            frame: frame.to_string(),
-        })?),
-        idle_timeout_ms: Some(60_000),
-        ..Default::default()
+    let want = Want::Frame {
+        job_id: job_id.to_string(),
+        frame: frame.to_string(),
     };
-    let stream = context.connect_mesh_stream(request).await?;
-    let (mut read, _write) = stream.into_split();
-    let len = read.read_u64().await.context("read frame length")?;
-    if len > MAX_FRAME_BYTES {
-        bail!("worker announced a {len}-byte frame");
-    }
-    let mut bytes = vec![0; len as usize];
-    read.read_exact(&mut bytes)
-        .await
-        .context("read frame bytes")?;
+    let bytes = transfer::fetch(context, worker, &want).await?;
     let dir = output_root().join(job_id);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(frame);
@@ -497,16 +485,25 @@ async fn fetch_frame(
 pub fn on_job(message: proto::ChannelMessage, mut context: PluginContext<'static>) -> Result<()> {
     let job: Job = serde_json::from_slice(&message.body)?;
     log(format!(
-        "job {} <- {}: {} frames {}-{}",
+        "job {} <- {}: {} ({}) frames {}-{}",
         job.job_id,
         short(&message.source_peer_id),
-        job.scene,
+        job.scene_name,
+        &job.scene_sha256.get(..12).unwrap_or(""),
         job.start,
         job.end
     ));
     tokio::spawn(async move {
         let started = Instant::now();
-        let result = run_blender(&job).await;
+        let mut scene_transfer = None;
+        let result = async {
+            let (scene, how) =
+                transfer::ensure_scene(&mut context, &message.source_peer_id, &job.scene_sha256)
+                    .await?;
+            scene_transfer = Some(how);
+            run_blender(&job, &scene).await
+        }
+        .await;
         let seconds = started.elapsed().as_secs_f64();
         let done = match result {
             Ok(frames) => {
@@ -521,6 +518,7 @@ pub fn on_job(message: proto::ChannelMessage, mut context: PluginContext<'static
                     frames,
                     seconds,
                     error: None,
+                    scene_transfer: scene_transfer.clone(),
                 }
             }
             Err(error) => {
@@ -531,6 +529,7 @@ pub fn on_job(message: proto::ChannelMessage, mut context: PluginContext<'static
                     frames: Vec::new(),
                     seconds,
                     error: Some(format!("{error:#}")),
+                    scene_transfer: scene_transfer.clone(),
                 }
             }
         };
@@ -546,50 +545,6 @@ pub fn on_job(message: proto::ChannelMessage, mut context: PluginContext<'static
         }
     });
     Ok(())
-}
-
-/// Worker side of a mesh stream: send the requested frame back.
-pub async fn open_stream(
-    request: proto::OpenStreamRequest,
-) -> PluginResult<Option<proto::OpenStreamResponse>> {
-    let wanted: FrameRequest = request
-        .metadata_json
-        .as_deref()
-        .ok_or_else(|| PluginError::invalid_params("mesh stream has no metadata"))
-        .and_then(|json| {
-            serde_json::from_str(json)
-                .map_err(|error| PluginError::invalid_params(error.to_string()))
-        })?;
-    if !safe_job_id(&wanted.job_id) || !safe_frame_name(&wanted.frame) {
-        return Err(PluginError::invalid_params("bad job id or frame name"));
-    }
-    let path = work_root().join(&wanted.job_id).join(&wanted.frame);
-    let bytes = std::fs::read(&path)
-        .map_err(|error| PluginError::invalid_params(format!("{}: {error}", path.display())))?;
-    let listener = bind_side_stream(PLUGIN_NAME, &request.stream_id)
-        .await
-        .map_err(|error| PluginError::internal(error.to_string()))?;
-    let response = listener.open_stream_response(&request);
-    tokio::spawn(async move {
-        let result: Result<()> = async {
-            let stream = listener.accept().await?;
-            let (_read, mut write) = stream.into_split();
-            write.write_u64(bytes.len() as u64).await?;
-            write.write_all(&bytes).await?;
-            write.shutdown().await?;
-            Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => log(format!(
-                "frame {} -> sent ({} KB)",
-                wanted.frame,
-                bytes.len() / 1024
-            )),
-            Err(error) => log(format!("frame {} send failed: {error:#}", wanted.frame)),
-        }
-    });
-    Ok(Some(response))
 }
 
 #[cfg(test)]
@@ -622,7 +577,8 @@ mod tests {
     fn job_messages_round_trip() {
         let job = Job {
             job_id: "job-1".into(),
-            scene: "C:\\s.blend".into(),
+            scene_sha256: "ab".repeat(32),
+            scene_name: "s.blend".into(),
             start: 1,
             end: 3,
         };
