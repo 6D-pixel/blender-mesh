@@ -25,9 +25,18 @@ use crate::render::CHANNEL;
 use crate::render::{log, now_ms, short};
 use crate::settings::RenderSettings;
 use crate::transfer;
+use crate::worker::{self, blender_exe, gpu_backend};
 
 pub const KIND_JOB: &str = "job";
 pub const KIND_JOB_DONE: &str = "job_done";
+pub const KIND_CANCEL: &str = "cancel";
+
+/// Coordinator → worker: stop rendering this job (another copy won, or the
+/// job was cancelled).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cancel {
+    pub job_id: String,
+}
 
 // ------------------------------------------------------------------ messages
 
@@ -44,6 +53,10 @@ pub struct Job {
     /// Overrides for the scene's render settings, the same for every worker.
     #[serde(default)]
     pub settings: RenderSettings,
+    /// Blender version the job needs, e.g. "5.3.1"; a worker with another
+    /// version refuses the job, so every frame comes from the same Blender.
+    #[serde(default)]
+    pub blender_version: Option<String>,
 }
 
 /// Worker → coordinator: the job finished or failed.
@@ -89,32 +102,6 @@ pub(crate) fn work_root() -> PathBuf {
         || std::env::temp_dir().join("blender-mesh-jobs"),
         PathBuf::from,
     )
-}
-
-/// `BLENDER_MESH_BLENDER`, or where Blender 5.3 installs on each OS.
-fn blender_exe() -> PathBuf {
-    if let Some(path) = std::env::var_os("BLENDER_MESH_BLENDER") {
-        return path.into();
-    }
-    if cfg!(target_os = "macos") {
-        "/Applications/Blender.app/Contents/MacOS/Blender".into()
-    } else if cfg!(windows) {
-        r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe".into()
-    } else {
-        "blender".into()
-    }
-}
-
-/// `BLENDER_MESH_GPU` (METAL, CUDA, OPTIX, HIP, ONEAPI), else METAL on macOS and CUDA elsewhere.
-fn gpu_backend() -> String {
-    std::env::var("BLENDER_MESH_GPU").unwrap_or_else(|_| {
-        if cfg!(target_os = "macos") {
-            "METAL"
-        } else {
-            "CUDA"
-        }
-        .to_string()
-    })
 }
 
 /// Only plain ids and `frame_<digits>.png` names may name files on disk.
@@ -209,7 +196,8 @@ pub(crate) async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> 
     let dir = work_root().join(&job.job_id);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let exe = blender_exe();
-    let output = tokio::process::Command::new(&exe)
+    let cancelled = worker::register(&job.job_id);
+    let child = tokio::process::Command::new(&exe)
         .args(blender_args(
             &scene.to_string_lossy(),
             &dir,
@@ -219,9 +207,21 @@ pub(crate) async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> 
             &job.settings,
         ))
         .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .with_context(|| format!("start Blender at {}", exe.display()))?;
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // Dropping the child (on cancel) kills Blender.
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("start Blender at {}", exe.display()));
+    let output = match child {
+        Ok(child) => tokio::select! {
+            output = child.wait_with_output() => output.context("wait for Blender"),
+            () = cancelled.notified() => Err(anyhow::anyhow!("cancelled")),
+        },
+        Err(error) => Err(error),
+    };
+    worker::unregister(&job.job_id);
+    let output = output?;
     let mut log_text = output.stdout;
     log_text.extend_from_slice(&output.stderr);
     let _ = std::fs::write(dir.join("blender.log"), &log_text);
@@ -250,6 +250,39 @@ pub(crate) async fn run_blender(job: &Job, scene: &Path) -> Result<Vec<String>> 
 
 // ------------------------------------------------------------------ worker
 
+/// Why this node won't render `job`, if it won't.
+pub(crate) fn refuse(job: &Job, me: &worker::WorkerInfo) -> Result<()> {
+    if !me.worker {
+        bail!("this node is not a render worker (set worker = true in its [plugin.settings])");
+    }
+    if let Some(wanted) = &job.blender_version
+        && wanted != &me.blender_version
+    {
+        bail!(
+            "job needs Blender {wanted}, this node has {}",
+            if me.blender_version.is_empty() {
+                "none"
+            } else {
+                &me.blender_version
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Worker side of `cancel`.
+pub fn on_cancel(message: &proto::ChannelMessage) -> Result<()> {
+    let cancel: Cancel = serde_json::from_slice(&message.body)?;
+    let was_running = worker::cancel(&cancel.job_id);
+    log(format!(
+        "cancel {} <- {}{}",
+        cancel.job_id,
+        short(&message.source_peer_id),
+        if was_running { "" } else { " (not running)" }
+    ));
+    Ok(())
+}
+
 /// Worker side of `job`: render in the background, then answer `job_done`.
 pub fn on_job(message: proto::ChannelMessage, mut context: PluginContext<'static>) -> Result<()> {
     let job: Job = serde_json::from_slice(&message.body)?;
@@ -266,6 +299,7 @@ pub fn on_job(message: proto::ChannelMessage, mut context: PluginContext<'static
         let started = Instant::now();
         let mut scene_transfer = None;
         let result = async {
+            refuse(&job, &worker::local_info().await)?;
             let (scene, how) =
                 transfer::ensure_scene(&mut context, &message.source_peer_id, &job.scene_sha256)
                     .await?;
@@ -374,6 +408,7 @@ mod tests {
                 samples: Some(8),
                 ..Default::default()
             },
+            blender_version: Some("5.3.1".into()),
         };
         let message = json_channel_message(CHANNEL, "worker", KIND_JOB, &job).unwrap();
         assert_eq!(message.target_peer_id, "worker");
@@ -396,5 +431,43 @@ mod tests {
             rendered_frames(dir.path()),
             ["frame_0001.png", "frame_0002.png"]
         );
+    }
+
+    #[test]
+    fn worker_refuses_when_not_opted_in_or_on_another_blender() {
+        let job = Job {
+            job_id: "j".into(),
+            scene_sha256: String::new(),
+            scene_name: String::new(),
+            start: 1,
+            end: 1,
+            settings: RenderSettings::default(),
+            blender_version: Some("5.3.1".into()),
+        };
+        let mut me = worker::WorkerInfo {
+            worker: false,
+            blender_version: "5.3.1".into(),
+            ..Default::default()
+        };
+        assert!(
+            refuse(&job, &me)
+                .unwrap_err()
+                .to_string()
+                .contains("not a render worker")
+        );
+        me.worker = true;
+        assert!(refuse(&job, &me).is_ok());
+        me.blender_version = "5.2.0".into();
+        let error = refuse(&job, &me).unwrap_err().to_string();
+        assert!(
+            error.contains("needs Blender 5.3.1") && error.contains("5.2.0"),
+            "{error}"
+        );
+        // a job that names no version runs on any Blender
+        let any = Job {
+            blender_version: None,
+            ..job
+        };
+        assert!(refuse(&any, &me).is_ok());
     }
 }
