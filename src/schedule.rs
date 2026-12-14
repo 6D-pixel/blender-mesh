@@ -24,10 +24,13 @@ use mesh_llm_plugin::{PluginContext, PluginError, PluginResult, json_channel_mes
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::job::{Job, JobDone, KIND_JOB, new_id, output_root, run_blender, safe_frame_name};
+use crate::job::{
+    Cancel, Job, JobDone, KIND_CANCEL, KIND_JOB, new_id, output_root, run_blender, safe_frame_name,
+};
 use crate::render::{CHANNEL, log, short};
 use crate::settings::RenderSettings;
 use crate::transfer::{self, Want};
+use crate::worker::{self, WorkerInfo};
 
 /// The coordinator's own worker name.
 pub const LOCAL: &str = "local";
@@ -50,7 +53,8 @@ pub struct RenderArgs {
     pub chunk_size: Option<u32>,
     /// Peer ids to use; defaults to every peer running blender-mesh.
     pub workers: Option<Vec<String>>,
-    /// Also render on this machine (default true).
+    /// Also render on this machine (default: when this node has
+    /// `worker = true`).
     pub use_local: Option<bool>,
     /// Give a chunk to someone else after this many seconds (default 1800).
     pub chunk_timeout_secs: Option<u64>,
@@ -59,6 +63,16 @@ pub struct RenderArgs {
     /// Override render settings (engine, samples, resolution, denoise);
     /// anything left out keeps the scene's own value.
     pub settings: Option<RenderSettings>,
+    /// Blender version every worker must have, e.g. "5.3.1"; defaults to
+    /// this machine's. Workers with another version are left out.
+    pub blender_version: Option<String>,
+}
+
+/// Input of the `cancel_render` tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CancelArgs {
+    /// The job to stop.
+    pub job_id: String,
 }
 
 /// Input of the `render_status` tool.
@@ -119,6 +133,7 @@ impl WorkerStats {
 #[derive(Debug)]
 struct RunJob {
     scene: PathBuf,
+    blender_version: Option<String>,
     scene_sha256: String,
     scene_name: String,
     settings: RenderSettings,
@@ -145,8 +160,9 @@ struct Scheduler {
     jobs: BTreeMap<String, RunJob>,
     /// Attempt id (also the worker-side job id) → attempt.
     attempts: BTreeMap<String, Attempt>,
-    /// Peers that answered a ping, so they run blender-mesh.
-    capable: BTreeSet<String>,
+    /// Peers that answered a ping (so they run blender-mesh), with what
+    /// they reported; `None` for an older blender-mesh that reports nothing.
+    peers: BTreeMap<String, Option<WorkerInfo>>,
 }
 
 fn scheduler() -> &'static Mutex<Scheduler> {
@@ -165,19 +181,70 @@ fn saved_context() -> &'static Mutex<Option<PluginContext<'static>>> {
 }
 
 /// A peer answered our ping or pinged us: it runs blender-mesh.
-pub fn peer_has_plugin(peer_id: &str) {
+pub fn peer_has_plugin(peer_id: &str, info: Option<WorkerInfo>) {
     scheduler()
         .lock()
         .unwrap()
-        .capable
-        .insert(peer_id.to_string());
+        .peers
+        .insert(peer_id.to_string(), info);
+}
+
+/// Tell a worker to stop an attempt that is no longer needed.
+fn send_cancel(attempt_id: String, worker_name: String) {
+    if worker_name == LOCAL {
+        worker::cancel(&attempt_id);
+        return;
+    }
+    tokio::spawn(async move {
+        let sent = async {
+            let mut ctx = context().context("no host connection yet")?;
+            let cancel = Cancel {
+                job_id: attempt_id.clone(),
+            };
+            let message = json_channel_message(CHANNEL, &worker_name, KIND_CANCEL, &cancel)?;
+            ctx.send_channel_message(message).await
+        }
+        .await;
+        match sent {
+            Ok(()) => log(format!("cancel {attempt_id} -> {}", short(&worker_name))),
+            Err(error) => log(format!(
+                "cancel {attempt_id} -> {} failed: {error:#}",
+                short(&worker_name)
+            )),
+        }
+    });
+}
+
+/// Why `info` can't render a job that needs Blender `wanted`, if it can't.
+fn unfit(info: Option<&WorkerInfo>, wanted: Option<&str>) -> Option<String> {
+    let Some(info) = info else {
+        return Some("runs an older blender-mesh that doesn't report its Blender".into());
+    };
+    if !info.worker {
+        return Some("not a render worker (worker = false)".into());
+    }
+    if info.blender_version.is_empty() {
+        return Some(format!(
+            "has no working Blender{}",
+            info.error
+                .as_ref()
+                .map_or_else(String::new, |e| format!(": {e}"))
+        ));
+    }
+    match wanted {
+        Some(wanted) if wanted != info.blender_version => Some(format!(
+            "has Blender {}, the job needs {wanted}",
+            info.blender_version
+        )),
+        _ => None,
+    }
 }
 
 /// A peer left the mesh: requeue whatever it was rendering.
 pub fn peer_down(peer_id: &str) {
     let lost: Vec<String> = {
         let mut sched = scheduler().lock().unwrap();
-        sched.capable.remove(peer_id);
+        sched.peers.remove(peer_id);
         sched
             .attempts
             .iter()
@@ -318,6 +385,7 @@ fn start_attempt((attempt_id, worker, job_id, chunk): Assignment) {
                 start: c.start,
                 end: c.end,
                 settings: run.settings.clone(),
+                blender_version: run.blender_version.clone(),
             },
             run.scene.clone(),
         )
@@ -443,16 +511,39 @@ async fn fetch_frames(
 }
 
 fn attempt_done(attempt_id: &str, frames: u32, seconds: f64) {
-    let mut sched = scheduler().lock().unwrap();
+    let losers = record_done(
+        &mut scheduler().lock().unwrap(),
+        attempt_id,
+        frames,
+        seconds,
+    );
+    for (loser, worker_name) in losers {
+        send_cancel(loser, worker_name);
+    }
+}
+
+/// Mark the chunk done; returns the other copies of it to cancel.
+fn record_done(
+    sched: &mut Scheduler,
+    attempt_id: &str,
+    frames: u32,
+    seconds: f64,
+) -> Vec<(String, String)> {
     let Some(attempt) = sched.attempts.remove(attempt_id) else {
-        return;
+        return Vec::new();
     };
     // Drop the other copy of this chunk, if the endgame started one.
-    sched
+    let losers: Vec<(String, String)> = sched
         .attempts
-        .retain(|_, a| !(a.job_id == attempt.job_id && a.chunk == attempt.chunk));
+        .iter()
+        .filter(|(_, a)| a.job_id == attempt.job_id && a.chunk == attempt.chunk)
+        .map(|(id, a)| (id.clone(), a.worker.clone()))
+        .collect();
+    for (loser, _) in &losers {
+        sched.attempts.remove(loser);
+    }
     let Some(job) = sched.jobs.get_mut(&attempt.job_id) else {
-        return;
+        return losers;
     };
     let stats = job.workers.entry(attempt.worker.clone()).or_default();
     stats.chunks += 1;
@@ -460,7 +551,7 @@ fn attempt_done(attempt_id: &str, frames: u32, seconds: f64) {
     stats.render_seconds += seconds;
     let chunk = &mut job.chunks[attempt.chunk];
     if matches!(chunk.state, ChunkState::Done { .. }) {
-        return;
+        return losers;
     }
     chunk.state = ChunkState::Done {
         by: attempt.worker.clone(),
@@ -477,6 +568,7 @@ fn attempt_done(attempt_id: &str, frames: u32, seconds: f64) {
         short(&attempt.worker),
         job.chunks.len()
     ));
+    losers
 }
 
 /// An attempt failed or was lost. `worker_gone` drops the worker at once.
@@ -635,6 +727,7 @@ async fn watchdog() {
         for (attempt_id, worker) in late {
             log(format!("{attempt_id} timed out on {}", short(&worker)));
             attempt_failed(&attempt_id, "timed out", true);
+            send_cancel(attempt_id, worker);
         }
         dispatch_all();
     }
@@ -675,24 +768,57 @@ pub async fn start_render(
     }
 
     let job_id = new_id("job-");
+    let me = worker::local_info().await;
+    let blender_version = args
+        .blender_version
+        .clone()
+        .or_else(|| (!me.blender_version.is_empty()).then(|| me.blender_version.clone()));
     let mut workers: BTreeMap<String, WorkerStats> = BTreeMap::new();
+    let mut skipped: BTreeMap<String, String> = BTreeMap::new();
     {
         let sched = scheduler().lock().unwrap();
         let peers: Vec<String> = match &args.workers {
             Some(list) => list.clone(),
-            None => sched.capable.iter().cloned().collect(),
+            None => sched.peers.keys().cloned().collect(),
         };
         for peer in peers {
-            workers.insert(peer, WorkerStats::default());
+            let info = sched.peers.get(&peer);
+            let reason = match info {
+                None => Some("has not answered a ping, so may not run blender-mesh".into()),
+                Some(info) => unfit(info.as_ref(), blender_version.as_deref()),
+            };
+            match reason {
+                Some(reason) => {
+                    skipped.insert(peer, reason);
+                }
+                None => {
+                    workers.insert(peer, WorkerStats::default());
+                }
+            }
         }
     }
-    if args.use_local.unwrap_or(true) {
-        workers.insert(LOCAL.into(), WorkerStats::default());
+    if args.use_local.unwrap_or(me.worker) {
+        match unfit(Some(&me), blender_version.as_deref()) {
+            Some(reason) => {
+                skipped.insert(LOCAL.into(), reason);
+            }
+            None => {
+                workers.insert(LOCAL.into(), WorkerStats::default());
+            }
+        }
+    }
+    for (name, reason) in &skipped {
+        log(format!("{job_id}: leaving out {}: {reason}", short(name)));
     }
     if workers.is_empty() {
-        return Err(invalid(
-            "no workers: no peer runs blender-mesh and use_local is false".into(),
-        ));
+        return Err(invalid(format!(
+            "no workers can render this job; left out: {}",
+            if skipped.is_empty() {
+                "none (no peer runs blender-mesh and this node is not a worker)".to_string()
+            } else {
+                serde_json::to_string(&skipped).unwrap_or_default()
+            }
+        )));
     }
     let chunks = plan_chunks(args.start, end, args.chunk_size.unwrap_or(4));
     let worker_names: Vec<String> = workers.keys().cloned().collect();
@@ -705,6 +831,7 @@ pub async fn start_render(
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             scene,
+            blender_version: blender_version.clone(),
             scene_sha256: sha256.clone(),
             settings,
             fps,
@@ -734,10 +861,80 @@ pub async fn start_render(
         "frames": format!("{}-{end}", args.start),
         "chunks": chunk_count,
         "workers": worker_names,
+        "left_out": skipped,
+        "blender_version": blender_version,
         "scene_sha256": sha256,
         "output": output_root().join(&job_id).display().to_string(),
         "next": "check progress with the render_status tool",
     }))
+}
+
+/// `cancel_render` tool: stop a job and every Blender still rendering it.
+pub fn cancel_render(args: CancelArgs) -> PluginResult<serde_json::Value> {
+    let stopped: Vec<(String, String)> = {
+        let mut sched = scheduler().lock().unwrap();
+        let Some(job) = sched.jobs.get_mut(&args.job_id) else {
+            return Err(PluginError::invalid_params(format!(
+                "no job {}",
+                args.job_id
+            )));
+        };
+        if !job.active() {
+            return Ok(serde_json::json!({ "job_id": args.job_id, "state": job.state }));
+        }
+        job.state = "cancelled".into();
+        job.finished = Some(job.started.elapsed());
+        let ids: Vec<(String, String)> = sched
+            .attempts
+            .iter()
+            .filter(|(_, a)| a.job_id == args.job_id)
+            .map(|(id, a)| (id.clone(), a.worker.clone()))
+            .collect();
+        for (id, _) in &ids {
+            sched.attempts.remove(id);
+        }
+        ids
+    };
+    log(format!(
+        "{} cancelled; stopping {} chunk(s)",
+        args.job_id,
+        stopped.len()
+    ));
+    let count = stopped.len();
+    for (attempt_id, worker_name) in stopped {
+        send_cancel(attempt_id, worker_name);
+    }
+    dispatch_all();
+    Ok(serde_json::json!({
+        "job_id": args.job_id,
+        "state": "cancelled",
+        "chunks_stopped": count,
+    }))
+}
+
+/// `workers` tool: this node and every peer running blender-mesh, with
+/// their Blender, GPUs and whether they render jobs.
+pub async fn workers() -> serde_json::Value {
+    let me = worker::local_info().await;
+    let peers: BTreeMap<String, serde_json::Value> = scheduler()
+        .lock()
+        .unwrap()
+        .peers
+        .iter()
+        .map(|(id, info)| {
+            let value = match info {
+                Some(info) => {
+                    let mut value = serde_json::to_value(info).unwrap_or_default();
+                    value["usable"] =
+                        serde_json::json!(unfit(Some(info), Some(&me.blender_version)).is_none());
+                    value
+                }
+                None => serde_json::json!({ "error": "older blender-mesh; reports nothing" }),
+            };
+            (id.clone(), value)
+        })
+        .collect();
+    serde_json::json!({ "this_node": me, "peers": peers })
 }
 
 /// `render_status` tool.
@@ -818,6 +1015,7 @@ mod tests {
     fn job(workers: &[&str], start: u32, end: u32, size: u32) -> RunJob {
         RunJob {
             scene: "/s.blend".into(),
+            blender_version: Some("5.3.1".into()),
             scene_sha256: "ab".repeat(32),
             scene_name: "s.blend".into(),
             settings: RenderSettings::default(),
@@ -907,5 +1105,62 @@ mod tests {
         assert!(joined.contains("-framerate 24 -start_number 60"));
         assert!(joined.contains("frame_%04d.png"));
         assert!(joined.ends_with("video.mp4"));
+    }
+
+    #[test]
+    fn workers_need_opt_in_and_the_same_blender() {
+        let mut info = WorkerInfo {
+            worker: true,
+            blender_version: "5.3.1".into(),
+            ..Default::default()
+        };
+        assert_eq!(unfit(Some(&info), Some("5.3.1")), None);
+        assert_eq!(unfit(Some(&info), None), None);
+        assert!(
+            unfit(Some(&info), Some("5.2.0"))
+                .unwrap()
+                .contains("needs 5.2.0")
+        );
+        assert!(unfit(None, None).unwrap().contains("older blender-mesh"));
+        info.worker = false;
+        assert!(
+            unfit(Some(&info), Some("5.3.1"))
+                .unwrap()
+                .contains("not a render worker")
+        );
+        info.worker = true;
+        info.blender_version.clear();
+        assert!(
+            unfit(Some(&info), None)
+                .unwrap()
+                .contains("no working Blender")
+        );
+    }
+
+    #[test]
+    fn finishing_a_chunk_cancels_its_other_copy() {
+        let mut sched = Scheduler::default();
+        sched
+            .jobs
+            .insert("j".into(), job(&["fast", "slow"], 1, 1, 1));
+        let slow = assign(&mut sched).remove(0);
+        // the endgame starts a second copy of the only chunk on "fast"
+        sched.attempts.insert(
+            "copy".into(),
+            Attempt {
+                job_id: "j".into(),
+                chunk: slow.3,
+                worker: "fast".into(),
+                started: Instant::now(),
+                fetching: false,
+            },
+        );
+        let losers = record_done(&mut sched, "copy", 1, 5.0);
+        assert_eq!(losers, [(slow.0.clone(), slow.1.clone())]);
+        assert!(sched.attempts.is_empty());
+        assert_eq!(
+            sched.jobs["j"].chunks[0].state,
+            ChunkState::Done { by: "fast".into() }
+        );
     }
 }
