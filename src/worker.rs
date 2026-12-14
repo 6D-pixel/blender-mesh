@@ -102,14 +102,18 @@ pub fn gpu_backend() -> String {
     if let Some(gpu) = settings_cell().lock().unwrap().gpu.clone() {
         return gpu;
     }
-    std::env::var("BLENDER_MESH_GPU").unwrap_or_else(|_| {
-        if cfg!(target_os = "macos") {
-            "METAL"
-        } else {
-            "CUDA"
-        }
-        .to_string()
-    })
+    std::env::var("BLENDER_MESH_GPU")
+        .ok()
+        // Interpolated into Python, so only known names.
+        .filter(|gpu| BACKENDS.contains(&gpu.as_str()))
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "METAL"
+            } else {
+                "CUDA"
+            }
+            .to_string()
+        })
 }
 
 /// The settings schema, so mesh-llm can validate `[plugin.settings]`.
@@ -240,14 +244,16 @@ fn running() -> &'static Mutex<HashMap<String, Arc<Notify>>> {
     RUNNING.get_or_init(Default::default)
 }
 
-/// Register a Blender run; `cancel(job_id)` wakes the returned handle.
-pub fn register(job_id: &str) -> Arc<Notify> {
+/// Register a run under `key`; `cancel(key)` wakes the returned handle.
+/// `None` if a run with that key is already registered.
+pub fn register(key: &str) -> Option<Arc<Notify>> {
+    let mut running = running().lock().unwrap();
+    if running.contains_key(key) {
+        return None;
+    }
     let notify = Arc::new(Notify::new());
-    running()
-        .lock()
-        .unwrap()
-        .insert(job_id.to_string(), notify.clone());
-    notify
+    running.insert(key.to_string(), notify.clone());
+    Some(notify)
 }
 
 pub fn unregister(job_id: &str) {
@@ -296,7 +302,11 @@ mod tests {
 
     #[test]
     fn cancel_reaches_a_registered_run_only() {
-        let notify = register("job-x");
+        let notify = register("job-x").unwrap();
+        assert!(
+            register("job-x").is_none(),
+            "a running key can't be taken twice"
+        );
         assert!(cancel("job-x"));
         assert!(!cancel("job-y"));
         // the permit is stored, so the waiter wakes at once
