@@ -6,12 +6,14 @@
 //! (see [`render`]). It also binds a loopback HTTP health server that answers
 //! host health checks.
 //!
-//! Phase 2 (one remote render): the `render` tool sends a job to a worker,
-//! which runs headless Blender and streams the frames back (see [`job`]).
+//! Phases 2-3 (remote render): the `render` tool sends a job to a worker,
+//! which pulls the scene (cached by hash), runs headless Blender and streams
+//! the frames back (see [`job`] and [`transfer`]).
 
 pub mod job;
 pub mod render;
 mod server;
+pub mod transfer;
 
 use std::time::Duration;
 
@@ -73,7 +75,7 @@ async fn run_async(args: Args) -> Result<()> {
         ],
         mcp: [
             mcp::tool("render")
-                .description("Render frames of a .blend scene on a worker's GPU and save them on this machine. The scene must already be on the worker.")
+                .description("Render frames of a .blend scene on a worker's GPU and save them on this machine. The scene is sent to the worker unless it already has it.")
                 .input::<job::RenderArgs>()
                 .handle(|args, context| Box::pin(job::start_render(args, context))),
             mcp::tool("render_status")
@@ -97,7 +99,7 @@ async fn run_async(args: Args) -> Result<()> {
         on_channel_message: render::on_channel_message,
         on_mesh_event: render::on_mesh_event,
     }
-    .on_open_stream(|request, _context| Box::pin(job::open_stream(request)));
+    .on_open_stream(|request, _context| Box::pin(transfer::serve(request)));
     PluginRuntime::run(plugin).await
 }
 
