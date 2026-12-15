@@ -21,7 +21,9 @@ On **every** machine:
 |---|---|---|
 | mesh-llm 0.81+ | `brew install mesh-llm/tap/mesh-llm` | `irm https://meshllm.cloud/install.ps1 \| iex` |
 | Blender (same version everywhere) | `brew install --cask blender` | `winget install BlenderFoundation.Blender` |
-| Rust, to build the plugin | `brew install rustup && rustup-init` | `winget install Rustlang.Rustup` |
+
+Rust is only needed if you build the plugin yourself (`brew install rustup` /
+`winget install Rustlang.Rustup`).
 
 On the machine you start renders from, also install **ffmpeg**
 (`brew install ffmpeg` / `winget install Gyan.FFmpeg`) to join the frames into a video.
@@ -31,7 +33,17 @@ messages from a machine whose clock is more than a couple of minutes off.
 
 ## Setup
 
-**1. Build and install the plugin** (on every machine):
+**1. Install the plugin** (on every machine):
+
+```sh
+mesh-llm plugins install 6D-pixel/blender-mesh
+```
+
+This downloads the [latest release](https://github.com/6D-pixel/blender-mesh/releases)
+for macOS (Apple Silicon), Linux (x86-64, ARM64) or Windows (x86-64, ARM64).
+
+<details>
+<summary>Or build it yourself (Intel Macs, or the latest code)</summary>
 
 ```sh
 git clone https://github.com/6D-pixel/blender-mesh
@@ -41,6 +53,7 @@ mesh-llm plugins install --archive target/blender-mesh-0.1.0-local.tar.gz --name
 ```
 
 On Windows the archive is `target\blender-mesh-0.1.0-local.zip`.
+</details>
 
 **2. Let the machine render**: add this to `~/.mesh-llm/config.toml`
 (Windows: `C:\Users\<you>\.mesh-llm\config.toml`):
