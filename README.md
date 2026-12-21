@@ -1,17 +1,55 @@
 # blender-mesh
 
-Render a Blender animation on several computers at once.
+**Turn the computers you already own into a Blender render farm.**
 
-blender-mesh is a plugin for [mesh-llm](https://github.com/Mesh-LLM/mesh-llm).
-You start a render on one machine; it splits the frames into small chunks,
-every machine on the mesh (including yours) renders chunks on its GPU, and the
-frames come back to you as a finished `video.mp4`. Faster GPUs simply take more
-chunks, and if a machine drops out its chunk is rendered by someone else.
+[![CI](https://github.com/6D-pixel/blender-mesh/actions/workflows/ci.yml/badge.svg)](https://github.com/6D-pixel/blender-mesh/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/6D-pixel/blender-mesh)](https://github.com/6D-pixel/blender-mesh/releases/latest)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
+
+One command renders a Blender animation on every GPU you have (a MacBook, a
+gaming laptop, a desktop) and hands you back a finished `video.mp4`.
 
 ![A frame from the test scene](docs/images/frame.jpg)
 
 *A frame of the test scene, rendered by a MacBook (M2) and a Windows laptop
-(GTX 1050 Ti) together: 48 frames in 4 min 36 s.*
+(GTX 1050 Ti) together: 48 frames in 4 min 36 s, against about 5 min 20 s on
+the MacBook alone. Two GPUs of similar speed should get close to twice as fast.*
+
+- **Scene sent once**: the scene file is sent to each machine once and cached.
+- **Fast and slow GPUs mix**: frames are handed out in small chunks, so faster
+  GPUs simply take more of them.
+- **Machines can drop out**: if a machine leaves, its chunk goes to another one.
+- **Mac, Windows and Linux**: Metal, CUDA, OptiX, HIP and oneAPI.
+- **Live progress** in the mesh-llm console.
+
+blender-mesh is a plugin for [mesh-llm](https://github.com/Mesh-LLM/mesh-llm),
+which connects your machines into a private mesh.
+
+## How it works
+
+```mermaid
+flowchart LR
+    you["Your machine<br/>(starts the job, renders too)"]
+    q[["Frame queue<br/>1-4 · 5-8 · 9-12 · …"]]
+    a["Laptop GPU"]
+    b["Desktop GPU"]
+    v(["video.mp4"])
+    you --> q
+    q -- "chunk + scene (once)" --> a
+    q -- "chunk + scene (once)" --> b
+    q -- chunk --> you
+    a -- PNG frames --> you
+    b -- PNG frames --> you
+    you -- ffmpeg --> v
+```
+
+1. You run `render` with a `.blend` file and a frame range.
+2. The frames are split into chunks of 4. Each machine with `worker = true`
+   takes a chunk, renders it with headless Blender, and asks for the next one.
+3. The scene travels over the mesh once per machine; the rendered PNGs stream
+   back to you.
+4. When every frame is in, ffmpeg joins them into `video.mp4`.
 
 ## What you need
 
