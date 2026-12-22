@@ -10,11 +10,13 @@
 One command renders a Blender animation on every GPU you have (a MacBook, a
 gaming laptop, a desktop) and hands you back a finished `video.mp4`.
 
-![A frame from the test scene](docs/images/frame.jpg)
+![120 frames of a Christmas scene being shared between a MacBook and an old laptop, then the finished animation](docs/images/demo.webp)
 
-*A frame of the test scene, rendered by a MacBook (M2) and a Windows laptop
-(GTX 1050 Ti) together: 48 frames in 4 min 36 s, against about 5 min 20 s on
-the MacBook alone. Two GPUs of similar speed should get close to twice as fast.*
+*A real render, sped up: 120 frames at 1080p in 26 min 55 s. The MacBook (M2)
+rendered 100 frames and an old laptop (GTX 1050 Ti) the other 20. At its
+measured 16 s per frame, the MacBook alone would need about 32 minutes. The
+closer your GPUs are in speed, the more you gain. The scene is built by
+[`demo/christmas.py`](demo/christmas.py).*
 
 - **Scene sent once**: the scene file is sent to each machine once and cached.
 - **Fast and slow GPUs mix**: frames are handed out in small chunks, so faster
