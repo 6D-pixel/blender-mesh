@@ -131,15 +131,18 @@ See which machines can render:
 mesh-llm plugins call blender-mesh workers
 ```
 
-Start a render (frames 1 to 48 of a scene on this machine):
+The easiest way is the **Render jobs** page in the mesh-llm console,
+**http://127.0.0.1:3131/plugins/blender-mesh/jobs**: it lists every machine
+that can render, and you start a job by filling in the scene path and frames
+and pressing **Render**. Progress shows live on the same page:
+
+![The Render jobs page in the mesh-llm console](docs/images/console.png)
+
+Or start it from a terminal (frames 1 to 48 of a scene on this machine):
 
 ```sh
 mesh-llm plugins call blender-mesh render --input '{"scene":"/path/to/scene.blend","start":1,"end":48}'
 ```
-
-Watch it live at **http://127.0.0.1:3131/plugins/blender-mesh/jobs**:
-
-![The Render jobs page in the mesh-llm console](docs/images/console.png)
 
 When it is done, the frames and `video.mp4` are in
 `~/blender-mesh-output/<job_id>/`:
