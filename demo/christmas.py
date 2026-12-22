@@ -177,25 +177,174 @@ def linear(id_data):
 
 
 # ------------------------------------------------------------------ materials
-snow_mat = principled("Snow", (0.85, 0.9, 1.0), rough=0.45)
-needles = principled("Needles", (0.012, 0.085, 0.03), rough=0.7)
-pine_mat = principled("Pine", (0.015, 0.06, 0.035), rough=0.8)
-bark = principled("Bark", (0.08, 0.04, 0.02), rough=0.9)
-wood = principled("Cabin", (0.12, 0.05, 0.025), rough=0.8)
-window = emission("Window", (1.0, 0.55, 0.2), 6.0)
-star_mat = emission("Star", (1.0, 0.75, 0.25), 18.0)
+# All textures are procedural, so the .blend needs no image files on workers.
+class Tex:
+    """Small helper to add texture nodes to a Principled material."""
+
+    def __init__(self, mat, stretch=(1, 1, 1)):
+        self.n, self.l = mat.node_tree.nodes, mat.node_tree.links
+        self.bsdf = self.n.get("Principled BSDF")
+        tc = self.n.new("ShaderNodeTexCoord")
+        mp = self.n.new("ShaderNodeMapping")
+        mp.inputs["Scale"].default_value = stretch
+        self.l.new(tc.outputs["Object"], mp.inputs["Vector"])
+        self.co = mp.outputs[0]
+
+    def noise(self, scale, detail=5):
+        t = self.n.new("ShaderNodeTexNoise")
+        t.inputs["Scale"].default_value = scale
+        t.inputs["Detail"].default_value = detail
+        self.l.new(self.co, t.inputs["Vector"])
+        return t.outputs["Fac"]
+
+    def voronoi(self, scale, randomness=1.0):
+        t = self.n.new("ShaderNodeTexVoronoi")
+        t.inputs["Scale"].default_value = scale
+        t.inputs["Randomness"].default_value = randomness
+        self.l.new(self.co, t.inputs["Vector"])
+        return t
+
+    def wave(self, scale, direction="X", distortion=0.0):
+        t = self.n.new("ShaderNodeTexWave")
+        t.bands_direction = direction
+        t.inputs["Scale"].default_value = scale
+        t.inputs["Distortion"].default_value = distortion
+        t.inputs["Detail"].default_value = 3
+        self.l.new(self.co, t.inputs["Vector"])
+        return t.outputs["Fac"]
+
+    def math(self, op, a, b=0.0):
+        m = self.n.new("ShaderNodeMath")
+        m.operation = op
+        for sock_, v in zip(m.inputs, (a, b)):
+            if isinstance(v, (int, float)):
+                sock_.default_value = v
+            else:
+                self.l.new(v, sock_)
+        return m.outputs[0]
+
+    def ramp(self, fac, *stops):
+        t = self.n.new("ShaderNodeValToRGB")
+        els = t.color_ramp.elements
+        while len(els) < len(stops):
+            els.new(0.5)
+        for e, (at, c) in zip(els, stops):
+            e.position = at
+            e.color = (*c, 1) if isinstance(c, tuple) else (c, c, c, 1)
+        self.l.new(fac, t.inputs["Fac"])
+        return t.outputs["Color"]
+
+    def color(self, socket):
+        self.l.new(socket, self.bsdf.inputs["Base Color"])
+        return self
+
+    def bump(self, height, strength=0.5, distance=0.05):
+        b = self.n.new("ShaderNodeBump")
+        b.inputs["Strength"].default_value = strength
+        b.inputs["Distance"].default_value = distance
+        self.l.new(height, b.inputs["Height"])
+        if self.bsdf:
+            self.l.new(b.outputs[0], self.bsdf.inputs["Normal"])
+        return b.outputs[0]
+
+
+def grainy(name, dark, light, scale, rough=0.7, metal=0.0, bump=0.4, distance=0.03, stretch=(1, 1, 1)):
+    """A material mottled between two colours, with matching bumps."""
+    mat = principled(name, light, rough, metal)
+    t = Tex(mat, stretch)
+    n = t.noise(scale)
+    t.color(t.ramp(n, (0.35, dark), (0.65, light))).bump(n, bump, distance)
+    return mat
+
+
+def snow_material():
+    mat = principled("Snow", (0.85, 0.9, 1.0), rough=0.5)
+    t = Tex(mat)
+    soft, fine = t.noise(1.3), t.noise(22, 3)
+    t.color(t.ramp(soft, (0.3, (0.62, 0.72, 0.92)), (0.7, (0.93, 0.95, 1.0))))
+    t.bump(t.math("ADD", soft, t.math("MULTIPLY", fine, 0.18)), 0.7, 0.16)
+    return mat
+
+
+def fir_material(name, dark, light, snow_amount):
+    """Needles that vary one by one, with snow lying on parts of the tree."""
+    mat = principled(name, light, rough=0.65)
+    t = Tex(mat)
+    geo = t.n.new("ShaderNodeNewGeometry")
+    green = t.ramp(geo.outputs["Random Per Island"], (0.0, dark), (1.0, light))
+    patches = t.ramp(t.noise(2.6, 4), (0.62 - snow_amount, 0.0), (0.72 - snow_amount, 1.0))
+    mix = t.n.new("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    by_type = [i for i in mix.inputs if i.type == "RGBA"]
+    t.l.new(patches, mix.inputs[0])
+    t.l.new(green, by_type[0])
+    by_type[1].default_value = (0.8, 0.87, 1.0, 1)
+    t.color(next(o for o in mix.outputs if o.type == "RGBA"))
+    return mat
+
+
+def wrapping(name, base, accent, pattern):
+    mat = principled(name, base, rough=0.35)
+    t = Tex(mat)
+    if pattern == "stripes":
+        f = t.wave(1.6, "DIAGONAL")
+        color = t.ramp(f, (0.48, base), (0.52, accent))
+    elif pattern == "candy":
+        f = t.wave(1.1, "X")
+        color = t.ramp(f, (0.68, base), (0.72, accent))
+    else:  # dots / confetti
+        v = t.voronoi(7, 0.25 if pattern == "dots" else 1.0)
+        color = t.ramp(v.outputs["Distance"], (0.27, accent), (0.31, base))
+    t.color(color).bump(t.noise(9), 0.12, 0.02)
+    return mat
+
+
+def ornament(name, color, style):
+    mat = principled(name, color, rough=0.14, metal=1.0)
+    t = Tex(mat)
+    if style == "glitter":
+        v = t.voronoi(75)
+        t.bump(t.ramp(v.outputs["Color"], (0, 0.0), (1, 1.0)), 0.8, 0.02)
+        mat.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.3
+    elif style == "bands":
+        t.color(t.ramp(t.wave(5.0, "Z"), (0.6, color), (0.66, (0.9, 0.85, 0.75))))
+    return mat
+
+
+snow_mat = snow_material()
+needles = fir_material("Needles", (0.006, 0.05, 0.018), (0.035, 0.17, 0.05), 0.03)
+pine_mat = fir_material("Pine", (0.006, 0.035, 0.022), (0.02, 0.085, 0.05), 0.16)
+shade_mat = principled("Inner branches", (0.004, 0.02, 0.009), rough=1.0)
+bark = grainy("Bark", (0.02, 0.01, 0.006), (0.13, 0.07, 0.04), 9, 0.9, bump=1.0, distance=0.06, stretch=(1, 1, 0.15))
+wood = grainy("Logs", (0.05, 0.02, 0.009), (0.22, 0.1, 0.045), 7, 0.75, bump=0.8, stretch=(1, 1, 0.08))
+plank = grainy("Planks", (0.03, 0.012, 0.007), (0.1, 0.04, 0.02), 9, 0.7, stretch=(1, 1, 0.1))
+stone = grainy("Chimney stone", (0.05, 0.045, 0.045), (0.24, 0.21, 0.2), 5, 0.9, bump=1.0, distance=0.08)
+brass = principled("Brass", (0.8, 0.55, 0.2), rough=0.3, metal=1.0)
+star_mat = principled("Star", (1.0, 0.62, 0.15), rough=0.25, metal=1.0)
+for key, value in (("Emission Color", (1.0, 0.6, 0.16, 1)), ("Emission Strength", 2.6)):
+    star_mat.node_tree.nodes["Principled BSDF"].inputs[key].default_value = value
+
+window = emission("Window", (1.0, 0.55, 0.2), 3.2)
+wt = Tex(window)  # uneven lamplight behind the glass
+wt.l.new(wt.ramp(wt.noise(2.2, 2), (0.3, (0.75, 0.24, 0.05)), (0.7, (1.0, 0.68, 0.3))),
+         wt.n["Emission"].inputs["Color"])
+
 ornament_mats = [
-    principled("Red ornament", (0.6, 0.02, 0.02), rough=0.12, metal=1.0),
-    principled("Gold ornament", (0.9, 0.6, 0.15), rough=0.15, metal=1.0),
-    principled("Silver ornament", (0.8, 0.82, 0.88), rough=0.1, metal=1.0),
+    ornament("Red ornament", (0.6, 0.02, 0.02), "plain"),
+    ornament("Red glitter ornament", (0.65, 0.03, 0.03), "glitter"),
+    ornament("Gold ornament", (0.9, 0.6, 0.15), "glitter"),
+    ornament("Banded ornament", (0.6, 0.03, 0.04), "bands"),
+    ornament("Silver ornament", (0.8, 0.82, 0.88), "plain"),
 ]
 wrap_mats = [
-    principled("Red paper", (0.45, 0.02, 0.03), rough=0.4),
-    principled("Green paper", (0.02, 0.22, 0.08), rough=0.4),
-    principled("Blue paper", (0.03, 0.08, 0.35), rough=0.4),
-    principled("White paper", (0.8, 0.8, 0.78), rough=0.4),
+    wrapping("Red paper", (0.5, 0.015, 0.02), (0.85, 0.8, 0.72), "dots"),
+    wrapping("Green paper", (0.015, 0.17, 0.06), (0.75, 0.6, 0.25), "confetti"),
+    wrapping("Blue paper", (0.02, 0.06, 0.3), (0.6, 0.72, 0.9), "confetti"),
+    wrapping("Candy paper", (0.8, 0.78, 0.74), (0.55, 0.02, 0.02), "stripes"),
 ]
-ribbon = principled("Ribbon", (0.95, 0.7, 0.2), rough=0.25, metal=0.6)
+ribbon = principled("Ribbon", (0.85, 0.55, 0.14), rough=0.3, metal=0.5)
+rt = Tex(ribbon)
+rt.bump(rt.noise(40, 2), 0.2, 0.01)
 
 # Twinkling string lights: four colours, each pulsing on its own phase.
 BULB_COLORS = [(1.0, 0.55, 0.15), (1.0, 0.15, 0.1), (0.2, 0.6, 1.0), (0.3, 1.0, 0.35)]
@@ -212,7 +361,8 @@ for i, color in enumerate(BULB_COLORS):
 
 hazy(snow_mat)
 hazy(pine_mat)
-hazy(wood)
+for m in (wood, plank, stone, shade_mat):
+    hazy(m)
 
 # ------------------------------------------------------------------ ground
 ground = add(bpy.ops.mesh.primitive_grid_add, "Snow ground", snow_mat, smooth=True,
@@ -223,6 +373,16 @@ disp = ground.modifiers.new("Drifts", "DISPLACE")
 disp.texture = tex
 disp.strength = 0.35
 disp.mid_level = 0.6
+bpy.context.view_layer.update()
+ground_now = ground.evaluated_get(bpy.context.evaluated_depsgraph_get())
+
+
+def ground_z(x, y):
+    """Height of the drifted snow at a point."""
+    hit, where, _, _ = ground_now.ray_cast(Vector((x, y, 10)), Vector((0, 0, -1)))
+    return where.z if hit else 0.0
+
+
 
 # ------------------------------------------------------------------ the tree
 TIERS = [(0.55, 1.75, 1.7), (1.45, 1.45, 1.6), (2.3, 1.15, 1.5), (3.1, 0.85, 1.4), (3.8, 0.55, 1.2)]
@@ -239,18 +399,72 @@ def tree_radius(z):
 
 add(bpy.ops.mesh.primitive_cylinder_add, "Trunk", bark, radius=0.22, depth=0.8,
     location=(0, 0, 0.35))
-for n, (base, radius, height) in enumerate(TIERS):
-    tier = add(bpy.ops.mesh.primitive_cone_add, f"Tier {n}", needles, vertices=48,
-               radius1=radius, radius2=0, depth=height, location=(0, 0, base + height / 2))
-    sub = tier.modifiers.new("Subdivide", "SUBSURF")
-    sub.subdivision_type = "SIMPLE"  # keeps the cone's shape, just adds geometry
-    sub.levels = sub.render_levels = 3
-    t = bpy.data.textures.new(f"Tier noise {n}", "VORONOI")
-    t.noise_scale = 0.18
-    d = tier.modifiers.new("Needles", "DISPLACE")
-    d.texture = t
-    d.strength = 0.08
-    bpy.ops.object.shade_smooth()
+
+
+def fir(name, tiers, mat, sprigs, needles_each, length, width, seed):
+    """A fir built from thousands of needles. Each sprig is a stem lying on the
+    surface of a cone tier, with flat needles fanned out along both sides."""
+    r_ = random.Random(seed)
+    verts, faces = [], []
+
+    def blade(root, tip, side):
+        i = len(verts)
+        verts.extend((root - side, root + side, tip))
+        faces.append((i, i + 1, i + 2))
+
+    areas = [radius * math.hypot(radius, height) for _, radius, height in tiers]
+    for (base, radius, height), area in zip(tiers, areas):
+        for _k in range(round(sprigs * area / sum(areas))):
+            t = 1 - math.sqrt(r_.random())     # even spread over the cone
+            if r_.random() < 0.22:
+                t = r_.uniform(0, 0.06)        # a fuller, ragged hem
+            a = r_.uniform(0, 2 * math.pi)
+            out_dir = Vector((math.cos(a), math.sin(a), 0))
+            around = Vector((-math.sin(a), math.cos(a), 0))
+            down = (out_dir * radius - Vector((0, 0, height))).normalized()
+            normal = around.cross(down).normalized()
+            if normal.dot(out_dir) < 0:
+                normal.negate()
+            stem = (down + out_dir * r_.uniform(0.1, 0.7) + around * r_.uniform(-0.45, 0.45)).normalized()
+            size = length * r_.uniform(0.7, 1.25)
+            rr = radius * (1 - t)
+            root = out_dir * rr + Vector((0, 0, base + height * t)) - stem * size * 0.65
+            across = stem.cross(normal).normalized()
+            blade(root, root + stem * size, across * width * 0.7)
+            for q in range(needles_each):
+                f = (q + 0.5) / needles_each
+                side = 1 if q % 2 else -1
+                at = root + stem * size * f
+                d = (stem * 0.75 + across * side + normal * r_.uniform(0.0, 0.5)).normalized()
+                blade(at, at + d * size * 0.42 * (1.15 - 0.6 * f), stem * width * 0.5)
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.materials.append(mat)
+    return mesh
+
+
+def cones(name, tiers, mat, shrink=0.86):
+    verts, faces = [], []
+    for base, radius, height in tiers:
+        i = len(verts)
+        verts += [(shrink * radius * math.cos(k * math.pi / 12), shrink * radius * math.sin(k * math.pi / 12),
+                   base + 0.06) for k in range(24)] + [(0, 0, base + height * 0.95)]
+        faces += [(i + k, i + (k + 1) % 24, i + 24) for k in range(24)] + [tuple(range(i + 23, i - 1, -1))]
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.materials.append(mat)
+    return mesh
+
+
+def place(name, mesh, loc=(0, 0, 0), scale=1.0, spin=0.0):
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location, obj.scale, obj.rotation_euler = loc, (scale,) * 3, (0, 0, spin)
+    scene.collection.objects.link(obj)
+    return obj
+
+
+place("Christmas tree", fir("Christmas tree", TIERS, needles, 4200, 26, 0.34, 0.016, 1))
+place("Christmas tree core", cones("Christmas tree core", TIERS, shade_mat))
 
 # String lights spiral around the tree.
 bpy.ops.mesh.primitive_uv_sphere_add(radius=0.045, segments=12, ring_count=6)
@@ -261,7 +475,7 @@ for k in range(COUNT):
     t = k / COUNT
     z = 0.75 + t * (TOP - 1.0)
     a = t * TURNS * 2 * math.pi
-    r = tree_radius(z) + 0.03
+    r = tree_radius(z) + 0.09
     mesh = bulb_mesh.copy()
     mesh.materials.append(bulb_mats[k % len(bulb_mats)])
     obj = bpy.data.objects.new(f"Bulb {k:03d}", mesh)
@@ -272,9 +486,11 @@ for k in range(COUNT):
 for k in range(36):
     z = rng.uniform(0.8, TOP - 0.9)
     a = rng.uniform(0, 2 * math.pi)
-    r = tree_radius(z) + 0.04
+    r = tree_radius(z) + 0.1
     add(bpy.ops.mesh.primitive_uv_sphere_add, f"Ornament {k:02d}", rng.choice(ornament_mats),
-        smooth=True, radius=rng.uniform(0.07, 0.11), location=(r * math.cos(a), r * math.sin(a), z - 0.05))
+        smooth=True, radius=(size := rng.uniform(0.08, 0.12)), location=(r * math.cos(a), r * math.sin(a), z - 0.05))
+    add(bpy.ops.mesh.primitive_cylinder_add, f"Ornament cap {k:02d}", brass, radius=0.025, depth=0.04,
+        vertices=12, location=(r * math.cos(a), r * math.sin(a), z - 0.05 + size))
 
 # Star on top, spinning once per loop.
 points = []
@@ -282,18 +498,11 @@ for k in range(10):
     ang = math.pi / 2 + k * math.pi / 5
     rad = 0.36 if k % 2 == 0 else 0.15
     points.append((rad * math.cos(ang), rad * math.sin(ang), 0))
-curve = bpy.data.curves.new("Star", "CURVE")
-curve.dimensions = "2D"
-curve.fill_mode = "BOTH"
-curve.extrude = 0.04
-curve.bevel_depth = 0.01
-spline = curve.splines.new("POLY")
-spline.points.add(len(points) - 1)
-for p, co in zip(spline.points, points):
-    p.co = (*co, 1)
-spline.use_cyclic_u = True
-star = bpy.data.objects.new("Star", curve)
-star.data.materials.append(star_mat)
+star_mesh = bpy.data.meshes.new("Star")  # faceted: rim plus a raised centre on each side
+star_mesh.from_pydata([*points, (0, 0, 0.11), (0, 0, -0.11)], [],
+                      [(k, (k + 1) % 10, 10) for k in range(10)] + [((k + 1) % 10, k, 11) for k in range(10)])
+star_mesh.materials.append(star_mat)
+star = bpy.data.objects.new("Star", star_mesh)
 star.location = (0, 0, TOP + 0.2)
 scene.collection.objects.link(star)
 for f, spin in ((1, 0.0), (FRAMES + 1, 2 * math.pi)):
@@ -308,25 +517,31 @@ for k in range(7):
     w, dpt, h = rng.uniform(0.35, 0.6), rng.uniform(0.35, 0.6), rng.uniform(0.25, 0.5)
     x, y = dist * math.cos(a), dist * math.sin(a)
     rot = rng.uniform(0, math.pi)
-    box = add(bpy.ops.mesh.primitive_cube_add, f"Present {k}", rng.choice(wrap_mats),
-              size=1, location=(x, y, h / 2 - 0.04))
+    corners = [ground_z(x + dx, y + dy) for dx in (-w / 2, w / 2) for dy in (-dpt / 2, dpt / 2)]
+    floor = min(corners) - 0.02
+    box = add(bpy.ops.mesh.primitive_cube_add, f"Present {k}", wrap_mats[(0, 3, 1, 2, 0, 3, 1)[k]],
+              size=1, location=(x, y, floor + h / 2))
     box.scale = (w, dpt, h)
     box.rotation_euler.z = rot
+    bevel = box.modifiers.new("Soft edges", "BEVEL")
+    bevel.width, bevel.segments = 0.025, 2
+    for i in range(4):  # bow
+        ang = rot + math.pi / 4 + i * math.pi / 2
+        loop = add(bpy.ops.mesh.primitive_torus_add, f"Bow {k}{i}", ribbon, smooth=True,
+                   major_radius=0.075, minor_radius=0.02, major_segments=20, minor_segments=8,
+                   location=(x + 0.075 * math.cos(ang), y + 0.075 * math.sin(ang), floor + h + 0.04))
+        loop.scale = (1, 0.55, 1.6)
+        loop.rotation_euler = (math.radians(65), 0, ang)
     for i, scale in enumerate(((w + 0.01, 0.07, h + 0.01), (0.07, dpt + 0.01, h + 0.01))):
         rb = add(bpy.ops.mesh.primitive_cube_add, f"Ribbon {k}{i}", ribbon,
-                 size=1, location=(x, y, h / 2 - 0.04))
+                 size=1, location=(x, y, floor + h / 2))
         rb.scale = scale
         rb.rotation_euler.z = rot
 
 # ------------------------------------------------------------------ background
-bpy.ops.mesh.primitive_cone_add(vertices=10, radius1=1.0, radius2=0, depth=2.6)
-pine_mesh = bpy.context.object.data
-pine_mesh.materials.append(pine_mat)
-bpy.data.objects.remove(bpy.context.object, do_unlink=True)
-bpy.ops.mesh.primitive_cone_add(vertices=10, radius1=0.55, radius2=0, depth=1.2)
-cap_mesh = bpy.context.object.data
-cap_mesh.materials.append(snow_mat)
-bpy.data.objects.remove(bpy.context.object, do_unlink=True)
+PINE = [(0.25, 1.0, 1.3), (0.85, 0.82, 1.2), (1.45, 0.62, 1.1), (2.0, 0.42, 0.95)]
+pine_meshes = [(fir(f"Pine {v}", PINE, pine_mat, 1100, 16, 0.32, 0.035, 20 + v),
+                cones(f"Pine core {v}", PINE, shade_mat)) for v in range(3)]
 placed = 0
 while placed < 40:
     x, y = rng.uniform(-24, 24), rng.uniform(8, 28)
@@ -335,24 +550,66 @@ while placed < 40:
     if abs(x) < 3.5 and y < 16:
         continue  # keep the sky behind the tree clear
     s = rng.uniform(0.9, 2.0)
-    for mesh, dz in ((pine_mesh, 1.3), (cap_mesh, 2.2)):
-        obj = bpy.data.objects.new(f"Pine {placed:02d}", mesh)
-        obj.location = (x, y, dz * s)
-        obj.scale = (s, s, s)
-        scene.collection.objects.link(obj)
+    spin = rng.uniform(0, 2 * math.pi)
+    for mesh in pine_meshes[placed % 3]:
+        place(f"Pine {placed:02d}", mesh, (x, y, -0.05), s * 1.1, spin)
     placed += 1
 
 # Cabin with lit windows.
-cabin = add(bpy.ops.mesh.primitive_cube_add, "Cabin", wood, size=1, location=(-6.5, 11, 1.1))
-cabin.scale = (3.2, 2.4, 2.2)
-roof = add(bpy.ops.mesh.primitive_cube_add, "Roof", snow_mat, size=1, location=(-6.5, 11, 2.2))
-roof.scale = (3.5, 1.85, 1.85)
-roof.rotation_euler.x = math.pi / 4  # a cube on its edge makes a gable roof
-for k, wx in enumerate((-7.3, -5.7)):
-    win = add(bpy.ops.mesh.primitive_plane_add, f"Window {k}", window, size=1,
-              location=(wx, 11 - 1.21, 1.25))
+CX, CY = -6.5, 11.0
+
+
+def box(name, mat, loc, dims, bevel=0.0, rot=(0, 0, 0)):
+    obj = add(bpy.ops.mesh.primitive_cube_add, name, mat, size=1, location=loc, rotation=rot)
+    obj.scale = dims
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    if bevel:
+        b = obj.modifiers.new("Bevel", "BEVEL")
+        b.width, b.segments = bevel, 3
+    return obj
+
+
+box("Cabin walls", plank, (CX, CY, 1.1), (3.1, 2.3, 2.2))
+for k in range(10):  # stacked logs, crossing at the corners
+    z = 0.12 + k * 0.23
+    for side in (-1, 1):
+        add(bpy.ops.mesh.primitive_cylinder_add, "Log", wood, smooth=True, radius=0.13, depth=3.65,
+            vertices=20, location=(CX, CY + side * 1.2, z), rotation=(0, math.pi / 2, 0))
+        add(bpy.ops.mesh.primitive_cylinder_add, "Log", wood, smooth=True, radius=0.13, depth=2.85,
+            vertices=20, location=(CX + side * 1.6, CY, z + 0.115), rotation=(math.pi / 2, 0, 0))
+for side in (-1, 1):  # roof: a plank slab with thick snow on it
+    tilt = side * math.radians(-42)
+    for name, mat, lift, dims in (("Roof boards", plank, 0.0, (4.1, 2.25, 0.08)),
+                                  ("Roof snow", snow_mat, 0.15, (4.2, 2.3, 0.26))):
+        slab = box(name, mat, (CX, CY + side * (0.76 + lift * 0.67), 2.72 + lift * 0.74), dims,
+                   0.0 if mat is plank else 0.11, (tilt, 0, 0))
+for side in (-1, 1):  # gable ends
+    gable = bpy.data.meshes.new("Gable")
+    gx = CX + side * 1.56
+    gable.from_pydata([(gx, CY - 1.3, 2.2), (gx, CY + 1.3, 2.2), (gx, CY, 3.36)], [], [(0, 1, 2)])
+    gable.materials.append(plank)
+    place("Gable", gable)
+for k in range(7):  # chimney, in rough courses of stone
+    box("Chimney", stone, (CX + 0.95, CY - 0.35, 2.75 + k * 0.17),
+        (0.5 + 0.05 * (k % 2), 0.5 + 0.05 * ((k + 1) % 2), 0.16), 0.03)
+box("Chimney snow", snow_mat, (CX + 0.95, CY - 0.35, 3.96), (0.62, 0.62, 0.14), 0.06)
+FRONT = CY - 1.36
+for k, wx in enumerate((CX - 0.98, CX + 0.98)):
+    win = add(bpy.ops.mesh.primitive_plane_add, f"Window {k}", window, size=1, location=(wx, FRONT, 1.25))
     win.rotation_euler.x = math.pi / 2
-    win.scale = (0.55, 0.6, 1)
+    win.scale = (0.62, 0.66, 1)
+    for dx in (-0.33, 0.0, 0.33):
+        box("Window frame", plank, (wx + dx, FRONT - 0.02, 1.25), (0.035 if dx == 0 else 0.07, 0.06, 0.74))
+    for dz in (-0.35, 0.0, 0.35):
+        box("Window frame", plank, (wx, FRONT - 0.02, 1.25 + dz), (0.72, 0.06, 0.035 if dz == 0 else 0.07))
+    box("Sill snow", snow_mat, (wx, FRONT - 0.07, 0.92), (0.8, 0.16, 0.08), 0.035)
+for k in range(4):
+    box("Door plank", plank, (CX - 0.24 + k * 0.16, FRONT, 0.75), (0.15, 0.06, 1.35), 0.012)
+add(bpy.ops.mesh.primitive_uv_sphere_add, "Door knob", brass, smooth=True, radius=0.035,
+    location=(CX + 0.2, FRONT - 0.06, 0.72))
+wreath = place("Door wreath", fir("Door wreath", [(0, 0.17, 0.03)], needles, 60, 12, 0.1, 0.012, 5),
+               (CX, FRONT - 0.05, 1.12))
+wreath.rotation_euler.x = math.pi / 2
 door_light = bpy.data.lights.new("Cabin glow", "POINT")
 door_light.color = (1.0, 0.55, 0.2)
 door_light.energy = 120
@@ -437,7 +694,19 @@ scene.collection.objects.link(holder)
 holder.modifiers.new("Snowfall", "NODES").node_group = snow
 
 # ------------------------------------------------------------------ mountains
-mountain_mat = hazy(principled("Mountain snow", (0.8, 0.86, 1.0), rough=0.6), start=40, full=170, most=0.45)
+mountain_mat = principled("Mountain snow and rock", (0.8, 0.86, 1.0), rough=0.7)
+mt = Tex(mountain_mat)
+mgeo = mt.n.new("ShaderNodeNewGeometry")
+for node in mt.n:
+    if node.type == "MAPPING":  # world position: the grid is stretched by its scale
+        mt.l.new(mgeo.outputs["Position"], node.inputs["Vector"])
+crag = mt.noise(0.22, 9)
+msep = mt.n.new("ShaderNodeSeparateXYZ")
+mt.l.new(mgeo.outputs["Normal"], msep.inputs[0])
+cover = mt.math("ADD", msep.outputs["Z"], mt.math("MULTIPLY", mt.math("SUBTRACT", crag, 0.5), 1.5))
+mt.color(mt.ramp(cover, (0.5, (0.05, 0.06, 0.09)), (0.62, (0.8, 0.87, 1.0))))  # rock where steep
+mt.bump(crag, 1.0, 2.5)
+hazy(mountain_mat, start=40, full=170, most=0.45)
 bpy.ops.mesh.primitive_grid_add(x_subdivisions=360, y_subdivisions=70, size=1, location=(0, 112, -1.0))
 ridge = bpy.context.object
 ridge.name = "Mountains"
@@ -461,33 +730,47 @@ moon_mat = bpy.data.materials.new("Moon surface")
 moon_mat.use_nodes = True
 mn, ml = moon_mat.node_tree.nodes, moon_mat.node_tree.links
 mn.clear()
-noise = mn.new("ShaderNodeTexNoise")
-noise.inputs["Scale"].default_value = 0.22
-noise.inputs["Detail"].default_value = 8
-mramp = mn.new("ShaderNodeValToRGB")
-mramp.color_ramp.elements[0].position = 0.42
-mramp.color_ramp.elements[0].color = (0.3, 0.31, 0.38, 1)
-mramp.color_ramp.elements[1].position = 0.62
-mramp.color_ramp.elements[1].color = (1.0, 0.97, 0.88, 1)
-ml.new(noise.outputs["Fac"], mramp.inputs["Fac"])
+mt = Tex(moon_mat)
+# Seas (dark patches), then craters at three sizes: a bowl with a raised rim.
+seas = mt.ramp(mt.math("ADD", mt.noise(0.13, 6), mt.math("MULTIPLY", mt.noise(0.9, 6), 0.18)),
+               (0.5, (0.3, 0.31, 0.36)), (0.68, (1.0, 0.95, 0.84)))
+relief = mt.math("MULTIPLY", mt.noise(1.4, 8), 0.35)
+for scale, keep, depth in ((0.2, 0.45, 1.0), (0.45, 0.45, 0.5), (1.1, 0.35, 0.22)):
+    v = mt.voronoi(scale)
+    chosen = mt.math("GREATER_THAN", mt.ramp(v.outputs["Color"], (0, 0.0), (1, 1.0)), keep)
+    bowl = mt.ramp(v.outputs["Distance"], (0.0, 0.15), (0.2, 0.25), (0.3, 1.0), (0.42, 0.5))
+    relief = mt.math("ADD", relief, mt.math("MULTIPLY", mt.math("MULTIPLY", mt.math("SUBTRACT", bowl, 0.5), chosen), depth))
+# The moon glows by itself, so light the relief from the upper left by hand.
+lit_by = mn.new("ShaderNodeVectorMath")
+lit_by.operation = "DOT_PRODUCT"
+lit_by.inputs[1].default_value = Vector((-0.55, -0.7, 0.45)).normalized()
+ml.new(mt.bump(relief, 1.0, 1.1), lit_by.inputs[0])
+shade = mn.new("ShaderNodeMapRange")
+shade.inputs["From Min"].default_value = 0.0
+shade.inputs["From Max"].default_value = 1.0
+shade.inputs["To Min"].default_value = 0.35
+shade.inputs["To Max"].default_value = 2.1
+ml.new(lit_by.outputs["Value"], shade.inputs["Value"])
 mem = mn.new("ShaderNodeEmission")
-mem.inputs["Strength"].default_value = 2.2
-ml.new(mramp.outputs["Color"], mem.inputs["Color"])
+ml.new(shade.outputs[0], mem.inputs["Strength"])
+ml.new(seas, mem.inputs["Color"])
 mout = mn.new("ShaderNodeOutputMaterial")
 ml.new(mem.outputs[0], mout.inputs["Surface"])
 add(bpy.ops.mesh.primitive_uv_sphere_add, "Moon", moon_mat, smooth=True,
-    radius=9.0, location=MOON, segments=48, ring_count=24)
+    radius=9.0, location=MOON, segments=96, ring_count=48)
 
 # ------------------------------------------------------------------ Santa
 # Santa's sleigh and four reindeer, flying right to left in front of the
 # moon. Built facing -X (the direction of travel) around an empty.
-red = principled("Santa red", (0.55, 0.02, 0.02), rough=0.45)
-fur = principled("Fur", (0.9, 0.9, 0.88), rough=0.9)
-skin = principled("Skin", (0.8, 0.5, 0.38), rough=0.6)
+red = grainy("Santa red", (0.32, 0.008, 0.01), (0.62, 0.025, 0.025), 14, 0.7)
+paint = grainy("Sleigh paint", (0.3, 0.006, 0.008), (0.5, 0.015, 0.015), 3, 0.5, bump=0.1)
+fur = grainy("Fur", (0.55, 0.55, 0.55), (0.95, 0.95, 0.93), 20, 0.95, bump=1.0, distance=0.05)
+skin = grainy("Skin", (0.65, 0.33, 0.24), (0.8, 0.5, 0.38), 6, 0.6, bump=0.05)
 gold = principled("Sleigh gold", (0.9, 0.62, 0.18), rough=0.25, metal=1.0)
-deer = principled("Reindeer", (0.22, 0.11, 0.05), rough=0.8)
-antler = principled("Antler", (0.5, 0.38, 0.25), rough=0.7)
-sack = principled("Sack", (0.35, 0.22, 0.1), rough=0.9)
+deer = grainy("Reindeer", (0.12, 0.05, 0.02), (0.36, 0.2, 0.1), 11, 0.85, bump=0.6, stretch=(0.4, 1, 1))
+antler = grainy("Antler", (0.3, 0.2, 0.11), (0.62, 0.48, 0.32), 14, 0.7)
+sack = grainy("Sack", (0.16, 0.09, 0.04), (0.42, 0.28, 0.14), 12, 0.95, bump=0.8)
+leather = principled("Black leather", (0.012, 0.012, 0.014), rough=0.4)
 nose = emission("Rudolph nose", (1.0, 0.05, 0.03), 40.0)
 team = bpy.data.objects.new("Santa's sleigh", None)
 scene.collection.objects.link(team)
@@ -502,22 +785,54 @@ def part(op, name, mat, parent, loc, scale=(1, 1, 1), rot=(0, 0, 0), **kw):
     obj.location = loc
     obj.scale = scale
     obj.rotation_euler = rot
+    if op is not cube:
+        bpy.ops.object.shade_smooth()
+    return obj
+
+
+def limb(name, mat, parent, a, b, r1, r2=None):
+    """A tapered rod from a to b."""
+    a, b = Vector(a), Vector(b)
+    obj = part(cone, name, mat, parent, (a + b) / 2, radius1=r1, radius2=r2 or r1 * 0.75,
+               depth=(b - a).length, vertices=12)
+    obj.rotation_euler = (b - a).to_track_quat("Z", "Y").to_euler()
     return obj
 
 
 cube, sphere, cyl, cone = (bpy.ops.mesh.primitive_cube_add, bpy.ops.mesh.primitive_uv_sphere_add,
                            bpy.ops.mesh.primitive_cylinder_add, bpy.ops.mesh.primitive_cone_add)
-SPH = dict(segments=16, ring_count=8)
-part(cube, "Sleigh body", red, team, (0.1, 0, 0.35), (1.5, 0.75, 0.45), size=1)
-part(cube, "Sleigh back", red, team, (0.75, 0, 0.7), (0.25, 0.75, 0.6), size=1)
-part(cube, "Sleigh trim", gold, team, (0.1, 0, 0.6), (1.52, 0.77, 0.06), size=1)
+SPH = dict(segments=28, ring_count=14)
+# Sleigh side profile (x, z), swept across its width.
+PROFILE = [(-0.95, 0.72), (-0.86, 0.42), (-0.6, 0.18), (0.75, 0.16), (1.0, 0.45), (1.12, 1.12),
+           (0.9, 1.08), (0.72, 0.66), (-0.45, 0.6), (-0.7, 0.8), (-0.88, 0.86)]
+n_ = len(PROFILE)
+hull = bpy.data.meshes.new("Sleigh body")
+hull.from_pydata([(x, y, z) for y in (-0.4, 0.4) for x, z in PROFILE], [],
+                 [tuple(range(n_)), tuple(range(2 * n_ - 1, n_ - 1, -1))]
+                 + [(k, k + n_, (k + 1) % n_ + n_, (k + 1) % n_) for k in range(n_)])
+hull.materials.append(paint)
+obj = place("Sleigh body", hull)
+obj.parent = team
+for y in (-0.41, 0.41):  # gold piping round the edge
+    for k in range(n_):
+        (x1, z1), (x2, z2) = PROFILE[k], PROFILE[(k + 1) % n_]
+        limb("Sleigh piping", gold, team, (x1, y, z1), (x2, y, z2), 0.028, 0.028)
 for y in (-0.33, 0.33):
-    part(cube, "Runner", gold, team, (0.0, y, -0.02), (2.0, 0.05, 0.05), size=1)
-    part(cyl, "Runner tip", gold, team, (-1.0, y, 0.12), (1, 1, 1), (math.pi / 2, 0, 0),
-         radius=0.15, depth=0.05, vertices=16)
+    path = [(1.1, -0.1), (-0.9, -0.1), (-1.15, 0.0), (-1.27, 0.2), (-1.2, 0.38), (-1.05, 0.36)]
+    for (x1, z1), (x2, z2) in zip(path, path[1:]):
+        limb("Runner", gold, team, (x1, y, z1), (x2, y, z2), 0.032, 0.032)
+    for x in (-0.55, 0.65):
+        limb("Runner strut", gold, team, (x, y, -0.1), (x, y, 0.2), 0.022, 0.022)
 part(sphere, "Sack", sack, team, (0.62, 0, 1.15), (0.32, 0.32, 0.38), radius=1, **SPH)
 part(sphere, "Santa body", red, team, (0.2, 0, 0.95), (0.36, 0.36, 0.42), radius=1, **SPH)
-part(sphere, "Santa belt", fur, team, (0.2, 0, 0.82), (0.37, 0.37, 0.08), radius=1, **SPH)
+part(cyl, "Santa belt", leather, team, (0.2, 0, 0.86), radius=0.365, depth=0.09, vertices=28)
+part(cyl, "Coat trim", fur, team, (0.2, 0, 0.7), radius=0.34, depth=0.09, vertices=28)
+for y in (-1, 1):
+    limb("Santa arm", red, team, (0.18, y * 0.3, 1.15), (-0.22, y * 0.27, 0.95), 0.12, 0.1)
+    part(sphere, "Santa cuff", fur, team, (-0.22, y * 0.27, 0.95), radius=0.11, **SPH)
+    part(sphere, "Santa mitten", leather, team, (-0.33, y * 0.26, 0.93), radius=0.085, **SPH)
+for k, (gx, gy, gz) in enumerate(((0.55, -0.16, 1.5), (0.75, 0.1, 1.48), (0.6, 0.17, 1.56))):
+    part(cube, "Gift in sack", wrap_mats[k], team, (gx, gy, gz), (0.2, 0.2, 0.2), (0.3 * k, 0.4, 0.5), size=1)
 part(sphere, "Santa head", skin, team, (0.12, 0, 1.42), radius=0.17, **SPH)
 part(sphere, "Santa beard", fur, team, (0.02, 0, 1.33), (0.12, 0.16, 0.17), radius=1, **SPH)
 part(cone, "Santa hat", red, team, (0.18, 0, 1.68), (1, 1, 1), (0, math.radians(25), 0),
@@ -530,19 +845,31 @@ for k, (x, y) in enumerate(((-2.3, -0.38), (-2.3, 0.38), (-3.9, -0.38), (-3.9, 0
     body.parent = team
     body.location = (x, y, 0.55)
     scene.collection.objects.link(body)
-    part(sphere, "Body", deer, body, (0, 0, 0), (0.55, 0.2, 0.22), radius=1, **SPH)
-    part(cyl, "Neck", deer, body, (-0.45, 0, 0.25), (1, 1, 1), (0, math.radians(-40), 0),
-         radius=0.08, depth=0.4, vertices=10)
-    part(sphere, "Head", deer, body, (-0.62, 0, 0.45), (0.17, 0.1, 0.1), radius=1, **SPH)
+    part(sphere, "Body", deer, body, (0, 0, 0), (0.5, 0.18, 0.2), radius=1, **SPH)
+    part(sphere, "Chest", deer, body, (-0.3, 0, 0.04), (0.22, 0.17, 0.22), radius=1, **SPH)
+    part(sphere, "Tail", fur, body, (0.5, 0, 0.1), (0.1, 0.05, 0.06), radius=1, **SPH)
+    limb("Neck", deer, body, (-0.36, 0, 0.08), (-0.62, 0, 0.46), 0.13, 0.08)
+    part(sphere, "Head", deer, body, (-0.68, 0, 0.5), (0.13, 0.085, 0.09), radius=1, **SPH)
+    limb("Muzzle", deer, body, (-0.7, 0, 0.49), (-0.88, 0, 0.42), 0.07, 0.045)
+    part(cyl, "Collar", red, body, (-0.47, 0, 0.24), (1, 1, 1), (0, math.radians(-34), 0),
+         radius=0.125, depth=0.05, vertices=20)
     for side in (-1, 1):
-        part(cyl, "Antler", antler, body, (-0.55, side * 0.07, 0.65), (1, 1, 1),
-             (side * math.radians(25), math.radians(-15), 0), radius=0.018, depth=0.3, vertices=6)
-    for lx in (-0.35, 0.35):
-        for ly in (-0.1, 0.1):
-            part(cyl, "Leg", deer, body, (lx, ly, -0.32), (1, 1, 1),
-                 (0, math.radians(35 if lx < 0 else -35), 0), radius=0.03, depth=0.45, vertices=6)
+        part(sphere, "Ear", deer, body, (-0.6, side * 0.11, 0.56), (0.03, 0.08, 0.035), radius=1, **SPH)
+        beam = [(-0.62, side * 0.05, 0.57), (-0.5, side * 0.16, 0.76), (-0.52, side * 0.24, 0.98)]
+        limb("Antler", antler, body, beam[0], beam[1], 0.022, 0.018)
+        limb("Antler", antler, body, beam[1], beam[2], 0.018, 0.008)
+        limb("Antler", antler, body, beam[1], (-0.68, side * 0.2, 0.9), 0.015, 0.006)
+        limb("Antler", antler, body, beam[0], (-0.74, side * 0.1, 0.74), 0.014, 0.006)
+        # galloping: front legs reach forward and fold, back legs push off
+        for hip, knee, hoof in (((-0.33, -0.05), (-0.56, -0.24), (-0.44, -0.44)),
+                                ((0.36, -0.04), (0.5, -0.26), (0.74, -0.38))):
+            shift = 0.05 * side
+            a, b, c = ((px + shift * i, side * 0.1, pz) for i, (px, pz) in enumerate((hip, knee, hoof)))
+            limb("Leg", deer, body, a, b, 0.065, 0.035)
+            limb("Leg", deer, body, b, c, 0.035, 0.024)
+            part(sphere, "Hoof", leather, body, c, radius=0.035, **SPH)
     if k == 2:
-        part(sphere, "Nose", nose, body, (-0.8, 0, 0.44), radius=0.05, **SPH)
+        part(sphere, "Nose", nose, body, (-0.9, 0, 0.43), radius=0.05, **SPH)
     # gallop: each reindeer bobs on its own phase
     for f in range(1, FRAMES + 1):
         body.location.z = 0.55 + 0.1 * math.sin(f * 0.5 + k * 1.3)
@@ -560,6 +887,17 @@ for y in (-0.38, 0.38):  # reins
     obj.data.materials.append(gold)
     obj.parent = team
     scene.collection.objects.link(obj)
+
+# A soft light that travels with the sleigh, so Santa isn't only a silhouette.
+fill = bpy.data.lights.new("Sleigh light", "POINT")
+fill.color = (1.0, 0.85, 0.7)
+fill.energy = 1100
+fill.shadow_soft_size = 1.0
+fill.specular_factor = 0.0  # no glare off the paint as the camera angle changes
+obj = bpy.data.objects.new("Sleigh light", fill)
+obj.parent = team
+obj.location = (-1.8, -3.4, 1.6)
+scene.collection.objects.link(obj)
 
 # Flight path: crosses in front of the moon around frame 72.
 team.scale = (2.2, 2.2, 2.2)
@@ -582,7 +920,7 @@ obj.rotation_euler = (math.radians(58), 0, math.radians(-35))
 scene.collection.objects.link(obj)
 
 for name, loc, color, energy, size_ in (
-    ("Tree glow front", (0.3, -2.2, 1.4), (1.0, 0.6, 0.3), 90, 1.0),
+    ("Tree glow front", (0.5, -3.6, 2.6), (1.0, 0.68, 0.4), 170, 1.2),
     ("Tree glow side", (-2.0, -0.4, 2.4), (1.0, 0.5, 0.35), 80, 1.0),
     ("Star glow", (0, -0.3, TOP + 0.2), (1.0, 0.75, 0.3), 25, 0.2),
 ):
