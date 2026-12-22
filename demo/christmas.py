@@ -1,6 +1,8 @@
 """Build the blender-mesh demo scene: a snowy Christmas night. A decorated
 tree with twinkling lights and a spinning star, presents, falling snow, pine
-trees and a cabin with warm windows, seen by a slowly orbiting camera.
+trees and a cabin with warm windows; behind them snowy mountains, a starry
+sky and a full moon, with Santa's sleigh flying across it. Seen by a slowly
+orbiting camera.
 
     blender -b --factory-startup --python demo/christmas.py -- out.blend
 
@@ -15,7 +17,7 @@ import sys
 import bpy
 from mathutils import Vector
 
-FRAMES = 120  # 5 s at 24 fps; snow, twinkle and star loop over this
+FRAMES = 120  # 5 s at 24 fps; snow, twinkle and star repeat over this
 SEED = 12
 
 out = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else "christmas.blend"
@@ -48,9 +50,58 @@ except TypeError:
 world = bpy.data.worlds.get("World") or bpy.data.worlds.new("World")
 scene.world = world
 world.use_nodes = True
-bg = world.node_tree.nodes["Background"]
-bg.inputs["Color"].default_value = (0.012, 0.022, 0.06, 1)
-bg.inputs["Strength"].default_value = 1.0
+wn, wl = world.node_tree.nodes, world.node_tree.links
+wn.clear()
+coord = wn.new("ShaderNodeTexCoord")
+wsep = wn.new("ShaderNodeSeparateXYZ")
+wl.new(coord.outputs["Generated"], wsep.inputs[0])
+ramp = wn.new("ShaderNodeValToRGB")  # sky: lighter at the horizon
+ramp.color_ramp.elements[0].position = 0.0
+ramp.color_ramp.elements[0].color = (0.035, 0.055, 0.15, 1)
+ramp.color_ramp.elements[1].position = 0.45
+ramp.color_ramp.elements[1].color = (0.004, 0.008, 0.028, 1)
+wl.new(wsep.outputs["Z"], ramp.inputs["Fac"])
+sky = wn.new("ShaderNodeBackground")
+wl.new(ramp.outputs["Color"], sky.inputs["Color"])
+
+# Stars: a Voronoi point in some cells, brighter in a few.
+vor = wn.new("ShaderNodeTexVoronoi")
+vor.inputs["Scale"].default_value = 140
+wl.new(coord.outputs["Generated"], vor.inputs["Vector"])
+dot = wn.new("ShaderNodeMapRange")
+dot.inputs["From Min"].default_value = 0.0
+dot.inputs["From Max"].default_value = 0.11
+dot.inputs["To Min"].default_value = 1.0
+dot.inputs["To Max"].default_value = 0.0
+wl.new(vor.outputs["Distance"], dot.inputs["Value"])
+rnd = wn.new("ShaderNodeSeparateColor")
+wl.new(vor.outputs["Color"], rnd.inputs[0])
+
+
+def wmath(op, a, b):
+    m = wn.new("ShaderNodeMath")
+    m.operation = op
+    for i, v in ((0, a), (1, b)):
+        if isinstance(v, (int, float)):
+            m.inputs[i].default_value = v
+        else:
+            wl.new(v, m.inputs[i])
+    return m.outputs[0]
+
+
+lit = wmath("GREATER_THAN", rnd.outputs[0], 0.72)          # ~28% of cells hold a star
+bright = wmath("POWER", rnd.outputs[1], 3.0)                # most stars dim, a few bright
+above = wmath("GREATER_THAN", wsep.outputs["Z"], 0.02)      # none below the horizon
+star = wmath("MULTIPLY", wmath("MULTIPLY", wmath("POWER", dot.outputs["Result"], 2.0), lit),
+             wmath("MULTIPLY", above, wmath("ADD", wmath("MULTIPLY", bright, 30.0), 4.0)))
+stars = wn.new("ShaderNodeBackground")
+stars.inputs["Color"].default_value = (0.85, 0.9, 1.0, 1)
+wl.new(star, stars.inputs["Strength"])
+both = wn.new("ShaderNodeAddShader")
+wl.new(sky.outputs[0], both.inputs[0])
+wl.new(stars.outputs[0], both.inputs[1])
+wout = wn.new("ShaderNodeOutputWorld")
+wl.new(both.outputs[0], wout.inputs["Surface"])
 
 
 # ------------------------------------------------------------------ helpers
@@ -75,6 +126,30 @@ def emission(name, color, strength):
     em.inputs["Strength"].default_value = strength
     outp = nodes.new("ShaderNodeOutputMaterial")
     mat.node_tree.links.new(em.outputs[0], outp.inputs["Surface"])
+    return mat
+
+
+HAZE = (0.035, 0.055, 0.14)
+
+
+def hazy(mat, start=18.0, full=140.0, most=0.85):
+    """Fade a material into the night haze with distance from the camera."""
+    nt = mat.node_tree
+    out_node = next(n for n in nt.nodes if n.type == "OUTPUT_MATERIAL")
+    surface = out_node.inputs["Surface"].links[0].from_socket
+    cam = nt.nodes.new("ShaderNodeCameraData")
+    fade = nt.nodes.new("ShaderNodeMapRange")
+    fade.inputs["From Min"].default_value = start
+    fade.inputs["From Max"].default_value = full
+    fade.inputs["To Max"].default_value = most
+    nt.links.new(cam.outputs["View Distance"], fade.inputs["Value"])
+    glow = nt.nodes.new("ShaderNodeEmission")
+    glow.inputs["Color"].default_value = (*HAZE, 1)
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    nt.links.new(fade.outputs["Result"], mix.inputs["Fac"])
+    nt.links.new(surface, mix.inputs[1])
+    nt.links.new(glow.outputs[0], mix.inputs[2])
+    nt.links.new(mix.outputs[0], out_node.inputs["Surface"])
     return mat
 
 
@@ -134,6 +209,10 @@ for i, color in enumerate(BULB_COLORS):
         strength.default_value = 4.0 + 14.0 * (0.5 + 0.5 * math.cos(2 * math.pi * t))
         strength.keyframe_insert("default_value", frame=f)
     bulb_mats.append(mat)
+
+hazy(snow_mat)
+hazy(pine_mat)
+hazy(wood)
 
 # ------------------------------------------------------------------ ground
 ground = add(bpy.ops.mesh.primitive_grid_add, "Snow ground", snow_mat, smooth=True,
@@ -230,12 +309,12 @@ for k in range(7):
     x, y = dist * math.cos(a), dist * math.sin(a)
     rot = rng.uniform(0, math.pi)
     box = add(bpy.ops.mesh.primitive_cube_add, f"Present {k}", rng.choice(wrap_mats),
-              size=1, location=(x, y, h / 2 + 0.08))
+              size=1, location=(x, y, h / 2 - 0.04))
     box.scale = (w, dpt, h)
     box.rotation_euler.z = rot
     for i, scale in enumerate(((w + 0.01, 0.07, h + 0.01), (0.07, dpt + 0.01, h + 0.01))):
         rb = add(bpy.ops.mesh.primitive_cube_add, f"Ribbon {k}{i}", ribbon,
-                 size=1, location=(x, y, h / 2 + 0.08))
+                 size=1, location=(x, y, h / 2 - 0.04))
         rb.scale = scale
         rb.rotation_euler.z = rot
 
@@ -356,6 +435,142 @@ N.new("NodeGroupInput")
 holder = bpy.data.objects.new("Snowfall", bpy.data.meshes.new("Snowfall"))
 scene.collection.objects.link(holder)
 holder.modifiers.new("Snowfall", "NODES").node_group = snow
+
+# ------------------------------------------------------------------ mountains
+mountain_mat = hazy(principled("Mountain snow", (0.8, 0.86, 1.0), rough=0.6), start=40, full=170, most=0.45)
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=360, y_subdivisions=70, size=1, location=(0, 112, -1.0))
+ridge = bpy.context.object
+ridge.name = "Mountains"
+ridge.scale = (360, 70, 1)
+ridge.data.materials.append(mountain_mat)
+for name, kind, scale, strength, mid in (("Broad", "CLOUDS", 22, 26, 0.25), ("Peaks", "VORONOI", 9, 11, 0.2)):
+    t = bpy.data.textures.new(f"Mountain {name}", kind)
+    t.noise_scale = scale
+    m = ridge.modifiers.new(name, "DISPLACE")
+    m.texture = t
+    m.texture_coords = "GLOBAL"
+    m.direction = "Z"  # not along normals: the grid is stretched by its scale
+    m.strength = strength
+    m.mid_level = mid
+bpy.ops.object.shade_smooth()
+
+# ------------------------------------------------------------------ moon
+cam_pos = Vector((0, -11.5, 1.6))
+MOON = cam_pos + Vector((-12, 66.5, 16.4)).normalized() * 160
+moon_mat = bpy.data.materials.new("Moon surface")
+moon_mat.use_nodes = True
+mn, ml = moon_mat.node_tree.nodes, moon_mat.node_tree.links
+mn.clear()
+noise = mn.new("ShaderNodeTexNoise")
+noise.inputs["Scale"].default_value = 0.22
+noise.inputs["Detail"].default_value = 8
+mramp = mn.new("ShaderNodeValToRGB")
+mramp.color_ramp.elements[0].position = 0.42
+mramp.color_ramp.elements[0].color = (0.3, 0.31, 0.38, 1)
+mramp.color_ramp.elements[1].position = 0.62
+mramp.color_ramp.elements[1].color = (1.0, 0.97, 0.88, 1)
+ml.new(noise.outputs["Fac"], mramp.inputs["Fac"])
+mem = mn.new("ShaderNodeEmission")
+mem.inputs["Strength"].default_value = 2.2
+ml.new(mramp.outputs["Color"], mem.inputs["Color"])
+mout = mn.new("ShaderNodeOutputMaterial")
+ml.new(mem.outputs[0], mout.inputs["Surface"])
+add(bpy.ops.mesh.primitive_uv_sphere_add, "Moon", moon_mat, smooth=True,
+    radius=9.0, location=MOON, segments=48, ring_count=24)
+
+# ------------------------------------------------------------------ Santa
+# Santa's sleigh and four reindeer, flying right to left in front of the
+# moon. Built facing -X (the direction of travel) around an empty.
+red = principled("Santa red", (0.55, 0.02, 0.02), rough=0.45)
+fur = principled("Fur", (0.9, 0.9, 0.88), rough=0.9)
+skin = principled("Skin", (0.8, 0.5, 0.38), rough=0.6)
+gold = principled("Sleigh gold", (0.9, 0.62, 0.18), rough=0.25, metal=1.0)
+deer = principled("Reindeer", (0.22, 0.11, 0.05), rough=0.8)
+antler = principled("Antler", (0.5, 0.38, 0.25), rough=0.7)
+sack = principled("Sack", (0.35, 0.22, 0.1), rough=0.9)
+nose = emission("Rudolph nose", (1.0, 0.05, 0.03), 40.0)
+team = bpy.data.objects.new("Santa's sleigh", None)
+scene.collection.objects.link(team)
+
+
+def part(op, name, mat, parent, loc, scale=(1, 1, 1), rot=(0, 0, 0), **kw):
+    op(**kw)
+    obj = bpy.context.object
+    obj.name = name
+    obj.data.materials.append(mat)
+    obj.parent = parent
+    obj.location = loc
+    obj.scale = scale
+    obj.rotation_euler = rot
+    return obj
+
+
+cube, sphere, cyl, cone = (bpy.ops.mesh.primitive_cube_add, bpy.ops.mesh.primitive_uv_sphere_add,
+                           bpy.ops.mesh.primitive_cylinder_add, bpy.ops.mesh.primitive_cone_add)
+SPH = dict(segments=16, ring_count=8)
+part(cube, "Sleigh body", red, team, (0.1, 0, 0.35), (1.5, 0.75, 0.45), size=1)
+part(cube, "Sleigh back", red, team, (0.75, 0, 0.7), (0.25, 0.75, 0.6), size=1)
+part(cube, "Sleigh trim", gold, team, (0.1, 0, 0.6), (1.52, 0.77, 0.06), size=1)
+for y in (-0.33, 0.33):
+    part(cube, "Runner", gold, team, (0.0, y, -0.02), (2.0, 0.05, 0.05), size=1)
+    part(cyl, "Runner tip", gold, team, (-1.0, y, 0.12), (1, 1, 1), (math.pi / 2, 0, 0),
+         radius=0.15, depth=0.05, vertices=16)
+part(sphere, "Sack", sack, team, (0.62, 0, 1.15), (0.32, 0.32, 0.38), radius=1, **SPH)
+part(sphere, "Santa body", red, team, (0.2, 0, 0.95), (0.36, 0.36, 0.42), radius=1, **SPH)
+part(sphere, "Santa belt", fur, team, (0.2, 0, 0.82), (0.37, 0.37, 0.08), radius=1, **SPH)
+part(sphere, "Santa head", skin, team, (0.12, 0, 1.42), radius=0.17, **SPH)
+part(sphere, "Santa beard", fur, team, (0.02, 0, 1.33), (0.12, 0.16, 0.17), radius=1, **SPH)
+part(cone, "Santa hat", red, team, (0.18, 0, 1.68), (1, 1, 1), (0, math.radians(25), 0),
+     radius1=0.17, radius2=0.02, depth=0.42, vertices=16)
+part(sphere, "Hat pompom", fur, team, (0.29, 0, 1.87), radius=0.06, **SPH)
+part(cyl, "Hat brim", fur, team, (0.13, 0, 1.53), radius=0.19, depth=0.06, vertices=16)
+
+for k, (x, y) in enumerate(((-2.3, -0.38), (-2.3, 0.38), (-3.9, -0.38), (-3.9, 0.38))):
+    body = bpy.data.objects.new(f"Reindeer {k}", None)
+    body.parent = team
+    body.location = (x, y, 0.55)
+    scene.collection.objects.link(body)
+    part(sphere, "Body", deer, body, (0, 0, 0), (0.55, 0.2, 0.22), radius=1, **SPH)
+    part(cyl, "Neck", deer, body, (-0.45, 0, 0.25), (1, 1, 1), (0, math.radians(-40), 0),
+         radius=0.08, depth=0.4, vertices=10)
+    part(sphere, "Head", deer, body, (-0.62, 0, 0.45), (0.17, 0.1, 0.1), radius=1, **SPH)
+    for side in (-1, 1):
+        part(cyl, "Antler", antler, body, (-0.55, side * 0.07, 0.65), (1, 1, 1),
+             (side * math.radians(25), math.radians(-15), 0), radius=0.018, depth=0.3, vertices=6)
+    for lx in (-0.35, 0.35):
+        for ly in (-0.1, 0.1):
+            part(cyl, "Leg", deer, body, (lx, ly, -0.32), (1, 1, 1),
+                 (0, math.radians(35 if lx < 0 else -35), 0), radius=0.03, depth=0.45, vertices=6)
+    if k == 2:
+        part(sphere, "Nose", nose, body, (-0.8, 0, 0.44), radius=0.05, **SPH)
+    # gallop: each reindeer bobs on its own phase
+    for f in range(1, FRAMES + 1):
+        body.location.z = 0.55 + 0.1 * math.sin(f * 0.5 + k * 1.3)
+        body.keyframe_insert("location", index=2, frame=f)
+
+for y in (-0.38, 0.38):  # reins
+    rein = bpy.data.curves.new("Rein", "CURVE")
+    rein.dimensions = "3D"
+    rein.bevel_depth = 0.012
+    sp = rein.splines.new("POLY")
+    sp.points.add(1)
+    sp.points[0].co = (-0.6, y * 0.6, 0.6, 1)
+    sp.points[1].co = (-3.9, y, 0.6, 1)
+    obj = bpy.data.objects.new("Rein", rein)
+    obj.data.materials.append(gold)
+    obj.parent = team
+    scene.collection.objects.link(obj)
+
+# Flight path: crosses in front of the moon around frame 72.
+team.scale = (2.2, 2.2, 2.2)
+crossing = cam_pos + (MOON - cam_pos) * ((48 - cam_pos.y) / (MOON - cam_pos).y)
+for f in range(1, FRAMES + 1):
+    x = crossing.x + 0.55 * (72 - f)
+    z = crossing.z + 0.02 * (f - 72) + 0.25 * math.sin(f * 0.15)
+    team.location = (x, 48, z)
+    team.rotation_euler = (0, math.radians(-6) + 0.05 * math.cos(f * 0.15), 0)
+    team.keyframe_insert("location", frame=f)
+    team.keyframe_insert("rotation_euler", frame=f)
 
 # ------------------------------------------------------------------ lights
 moon = bpy.data.lights.new("Moon", "SUN")
