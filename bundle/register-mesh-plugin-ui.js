@@ -1,9 +1,10 @@
 // blender-mesh console page: workers and render jobs, refreshed every 2 s.
 // Plain browser JavaScript; mesh-llm loads it as an ES module and calls
 // registerMeshPluginUi(host). Data comes from the plugin's own tools
-// (workers, render_status, cancel_render) through host.network.
+// (render, workers, render_status, cancel_render) through host.network.
 
 const REFRESH_MS = 2000;
+const FORM_KEY = "blender-mesh.render-form";
 
 export async function registerMeshPluginUi(_host) {
   return { pages: { jobs: mountJobsPage } };
@@ -47,11 +48,99 @@ function mountJobsPage({ element, host, page }) {
   Object.assign(element.style, { display: "grid", gap: "18px", maxWidth: "980px", padding: "4px", color: t.foreground });
 
   const heading = el("h2", page.label, { fontSize: "1.25rem", fontWeight: "650", margin: "0" });
-  const note = el("p", "Start a job with `mesh-llm plugins call blender-mesh render`. This page shows every machine that can render and the jobs started from this machine.", { margin: "0", maxWidth: "72ch", opacity: "0.8" });
+  const note = el("p", "Start a render below, or with `mesh-llm plugins call blender-mesh render`. This page shows every machine that can render and the jobs started from this machine.", { margin: "0", maxWidth: "72ch", opacity: "0.8" });
+  const formBox = el("section", undefined, panel);
   const workersBox = el("section", undefined, panel);
   const jobsBox = el("section", undefined, panel);
   const error = el("p", "", { color: t.bad, margin: "0" });
-  element.replaceChildren(heading, note, error, workersBox, jobsBox);
+  element.replaceChildren(heading, note, error, formBox, workersBox, jobsBox);
+
+  const buttonStyle = {
+    background: t.panel, border: `1px solid ${t.border}`, borderRadius: t.radius,
+    color: t.foreground, cursor: "pointer", font: "inherit", padding: "4px 10px",
+  };
+  const inputStyle = {
+    background: t.panel, border: `1px solid ${t.border}`, borderRadius: t.radius,
+    color: t.foreground, font: "inherit", padding: "4px 8px", boxSizing: "border-box", width: "100%",
+  };
+
+  function field(label, input, width) {
+    const wrap = el("label", undefined, { display: "grid", gap: "4px", fontSize: "0.8rem", flex: width ? `0 0 ${width}` : "1 1 280px" });
+    wrap.append(el("span", label, { opacity: "0.8" }), input);
+    return wrap;
+  }
+
+  function input(type, placeholder) {
+    const node = el("input", undefined, inputStyle);
+    node.type = type;
+    node.placeholder = placeholder;
+    if (type === "number") node.min = "0";
+    return node;
+  }
+
+  function buildForm() {
+    const scene = input("text", "/path/to/scene.blend");
+    const start = input("number", "1");
+    const end = input("number", "48");
+    const samples = input("number", "scene's");
+    const resolution = input("number", "100");
+    const saved = (() => { try { return JSON.parse(localStorage.getItem(FORM_KEY) || "{}"); } catch { return {}; } })();
+    scene.value = saved.scene ?? "";
+    start.value = saved.start ?? "1";
+    end.value = saved.end ?? "";
+    samples.value = saved.samples ?? "";
+    resolution.value = saved.resolution ?? "";
+
+    const button = el("button", "Render", { ...buttonStyle, background: t.good, color: "white", fontWeight: "600", padding: "6px 18px", alignSelf: "end" });
+    const status = el("p", "", { margin: "0", fontSize: "0.85rem" });
+    const row = el("div", undefined, { display: "flex", flexWrap: "wrap", gap: "10px", alignItems: "end" });
+    row.append(
+      field("Scene (.blend on this machine)", scene),
+      field("First frame", start, "90px"),
+      field("Last frame", end, "90px"),
+      field("Samples", samples, "90px"),
+      field("Resolution %", resolution, "100px"),
+      button,
+    );
+
+    async function submit(event) {
+      event?.preventDefault();
+      const values = { scene: scene.value.trim(), start: start.value, end: end.value, samples: samples.value, resolution: resolution.value };
+      if (!values.scene || values.start === "") {
+        status.style.color = t.bad;
+        status.textContent = "Give a scene path and a first frame.";
+        return;
+      }
+      localStorage.setItem(FORM_KEY, JSON.stringify(values));
+      const args = { scene: values.scene, start: Number(values.start) };
+      if (values.end !== "") args.end = Number(values.end);
+      const settings = {};
+      if (values.samples !== "") settings.samples = Number(values.samples);
+      if (values.resolution !== "") settings.resolution_percent = Number(values.resolution);
+      if (Object.keys(settings).length) args.settings = settings;
+
+      button.disabled = true;
+      status.style.color = t.foreground;
+      status.textContent = "Starting…";
+      try {
+        const reply = await callTool(host, "render", args);
+        const workers = (reply?.workers || []).map(short).join(", ");
+        const leftOut = reply?.left_out && Object.keys(reply.left_out).length ? ` Left out: ${JSON.stringify(reply.left_out)}` : "";
+        status.textContent = `Started ${reply?.job_id ?? "job"}: ${reply?.chunks ?? "?"} chunks on ${workers || "?"}.${leftOut}`;
+        host.notifications.show({ title: `Started ${reply?.job_id ?? "render"}`, tone: "success" });
+      } catch (e) {
+        status.style.color = t.bad;
+        status.textContent = `Could not start: ${e}`;
+      }
+      button.disabled = false;
+      refresh();
+    }
+
+    const form = el("form", undefined, { display: "grid", gap: "10px", margin: "0" });
+    form.append(row, status);
+    form.addEventListener("submit", submit);
+    formBox.replaceChildren(el("h3", "Start a render", { fontSize: "0.95rem", margin: "0" }), form);
+  }
 
   function table(headers, rows) {
     const tableNode = el("table", undefined, { borderCollapse: "collapse", width: "100%", fontSize: "0.875rem" });
@@ -112,10 +201,7 @@ function mountJobsPage({ element, host, page }) {
       if (job.error) details.append(el("span", job.error, { color: t.bad }));
       let action = "";
       if (job.state === "running") {
-        action = el("button", "Cancel", {
-          background: t.panel, border: `1px solid ${t.border}`, borderRadius: t.radius,
-          color: t.foreground, cursor: "pointer", font: "inherit", padding: "4px 10px",
-        });
+        action = el("button", "Cancel", buttonStyle);
         action.addEventListener("click", async () => {
           action.disabled = true;
           try {
@@ -137,6 +223,7 @@ function mountJobsPage({ element, host, page }) {
 
   let stopped = false;
   let timer = null;
+  buildForm();
   async function refresh() {
     try {
       const [workers, jobs] = await Promise.all([callTool(host, "workers"), callTool(host, "render_status")]);
